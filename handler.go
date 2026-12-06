@@ -1,0 +1,543 @@
+package trpc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// HTTPHandler returns an http.Handler mounted at basePath (e.g. "/api/trpc").
+func (r *Router) HTTPHandler(basePath string) http.Handler {
+	cleanBase := strings.TrimRight(basePath, "/")
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.serveHTTPWithBase(w, req, cleanBase)
+	})
+}
+
+// ServeHTTP implements http.Handler using the Router's configured basePath (or req.PathValue("path")).
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.serveHTTPWithBase(w, req, r.basePath)
+}
+
+// Call invokes a procedure directly in-process (useful for SSR loaders and unit tests).
+// Input is marshaled through SuperJSON if enabled on the router.
+func (r *Router) Call(ctx context.Context, path string, input any) (any, error) {
+	var raw json.RawMessage
+	var hasInput bool
+	if input != nil {
+		hasInput = true
+		var b []byte
+		var err error
+		if r.useSuperJSON {
+			b, err = MarshalSuperJSON(input)
+		} else {
+			b, err = json.Marshal(input)
+		}
+		if err != nil {
+			return nil, WrapError(CodeBadRequest, "Failed to encode input", err)
+		}
+		raw = b
+	}
+
+	r.mu.RLock()
+	proc := r.procedures[path]
+	globalMW := append([]MiddlewareFunc(nil), r.middlewares...)
+	r.mu.RUnlock()
+
+	if proc == nil {
+		return nil, NotFound(fmt.Sprintf(`No procedure found on path %q`, path))
+	}
+
+	c := &Context{
+		ctx:        ctx,
+		path:       path,
+		procType:   proc.procType,
+		batchIndex: 0,
+		rawInput:   raw,
+		hasInput:   hasInput,
+		superJSON:  r.useSuperJSON,
+	}
+	return r.executeProcedure(c, proc, globalMW)
+}
+
+func (r *Router) serveHTTPWithBase(w http.ResponseWriter, req *http.Request, basePath string) {
+	w.Header().Add("Vary", "trpc-accept, accept")
+	if r.cacheControl != "" {
+		w.Header().Set("Cache-Control", r.cacheControl)
+	}
+
+	if req.Method == http.MethodHead {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodPost {
+		r.writeTopLevelError(w, req, "", MethodNotSupported(fmt.Sprintf("Unsupported HTTP method %s", req.Method)))
+		return
+	}
+
+	rawPath := extractProcedurePath(req, basePath)
+	if unescaped, err := url.PathUnescape(rawPath); err == nil {
+		rawPath = unescaped
+	}
+	rawPath = strings.TrimLeft(rawPath, "/")
+
+	query := req.URL.Query()
+	isBatch := query.Get("batch") == "1"
+	isStream := wantsJSONL(req.Header)
+
+	if isBatch && !r.allowBatching {
+		r.writeTopLevelError(w, req, rawPath, BadRequest("Batching is not enabled on the server"))
+		return
+	}
+	if isStream && !isBatch {
+		r.writeTopLevelError(w, req, rawPath, BadRequest("Streaming requests must be batched (you can do a batch of 1)"))
+		return
+	}
+
+	var paths []string
+	if isBatch {
+		paths = strings.Split(rawPath, ",")
+	} else {
+		paths = []string{rawPath}
+	}
+
+	if isBatch && r.maxBatchSize > 0 && len(paths) > r.maxBatchSize {
+		r.writeTopLevelError(w, req, rawPath, BadRequest("Batch call exceeds maximum size"))
+		return
+	}
+
+	// Parse request inputs (either GET ?input=... or POST JSON body).
+	inputs, err := r.parseInputs(req, query, isBatch, len(paths))
+	if err != nil {
+		r.writeTopLevelError(w, req, rawPath, AsError(err))
+		return
+	}
+
+	// Resolve procedures and validate no mixed query/mutation types in a batch.
+	r.mu.RLock()
+	globalMW := append([]MiddlewareFunc(nil), r.middlewares...)
+	procs := make([]*procedure, len(paths))
+	seenTypes := make(map[ProcedureType]bool, 2)
+	for i, p := range paths {
+		proc := r.procedures[p]
+		procs[i] = proc
+		if proc != nil {
+			seenTypes[proc.procType] = true
+		}
+	}
+	r.mu.RUnlock()
+
+	if len(seenTypes) > 1 {
+		r.writeTopLevelError(w, req, rawPath, BadRequest("Cannot mix procedure types in call: query, mutation"))
+		return
+	}
+
+	// Streaming JSONL batch response (`unstable_httpBatchStreamLink` / `httpBatchStreamLink`).
+	if isStream {
+		r.serveJSONLStream(w, req, paths, procs, inputs, globalMW)
+		return
+	}
+
+	// Standard JSON response (single or batch).
+	r.serveStandardJSON(w, req, isBatch, paths, procs, inputs, globalMW)
+}
+
+func extractProcedurePath(req *http.Request, basePath string) string {
+	// Prefer Laravel / Go 1.22 ServeMux wildcard param if present.
+	if pv := req.PathValue("path"); pv != "" {
+		return pv
+	}
+	p := req.URL.Path
+	if basePath != "" {
+		if strings.HasPrefix(p, basePath+"/") {
+			return strings.TrimPrefix(p, basePath+"/")
+		}
+		if p == basePath {
+			return ""
+		}
+	}
+	// Fallback: if mounted under /api/trpc/... without explicit basePath
+	if idx := strings.Index(p, "/api/trpc/"); idx >= 0 {
+		return p[idx+len("/api/trpc/"):]
+	}
+	return strings.TrimLeft(p, "/")
+}
+
+func wantsJSONL(h http.Header) bool {
+	if ta := strings.TrimSpace(h.Get("trpc-accept")); ta != "" {
+		return strings.EqualFold(ta, "application/jsonl")
+	}
+	if accept := h.Get("Accept"); accept != "" {
+		for _, part := range strings.Split(accept, ",") {
+			// Strip optional quality params like ";q=0.9"
+			media := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
+			if strings.EqualFold(media, "application/jsonl") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type parsedInput struct {
+	raw     json.RawMessage
+	present bool
+}
+
+func (r *Router) parseInputs(req *http.Request, query url.Values, isBatch bool, count int) ([]parsedInput, error) {
+	result := make([]parsedInput, count)
+
+	var bodyBytes []byte
+	if req.Method == http.MethodGet {
+		rawInput := query.Get("input")
+		if rawInput == "" {
+			return result, nil
+		}
+		bodyBytes = []byte(rawInput)
+	} else {
+		// POST request: check Content-Type if a non-empty body is present.
+		ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
+		if ct != "" && !strings.HasPrefix(ct, "application/json") {
+			return nil, NewError(CodeUnsupportedMediaType, fmt.Sprintf(`Unsupported content-type %q`, req.Header.Get("Content-Type")))
+		}
+		if req.Body == nil {
+			return result, nil
+		}
+		limit := r.maxBodyBytes
+		if limit <= 0 {
+			limit = 4 << 20
+		}
+		limited := io.LimitReader(req.Body, limit+1)
+		var err error
+		bodyBytes, err = io.ReadAll(limited)
+		if err != nil {
+			return nil, WrapError(CodeBadRequest, "Failed to read request body", err)
+		}
+		if int64(len(bodyBytes)) > limit {
+			return nil, NewError(CodePayloadTooLarge, "Request body exceeds maximum allowed size")
+		}
+		bodyBytes = bytes.TrimSpace(bodyBytes)
+		if len(bodyBytes) == 0 {
+			return result, nil
+		}
+	}
+
+	if !isBatch {
+		if !json.Valid(bodyBytes) {
+			return nil, NewError(CodeParseError, "Invalid JSON in input")
+		}
+		result[0] = parsedInput{raw: json.RawMessage(bodyBytes), present: true}
+		return result, nil
+	}
+
+	// Batch call: input MUST be a JSON object keyed by string index ("0", "1", ...).
+	var batchMap map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &batchMap); err != nil {
+		// Distinguish invalid JSON from non-object JSON (e.g. array/string)
+		if !json.Valid(bodyBytes) {
+			return nil, NewError(CodeParseError, "Invalid JSON in batch input")
+		}
+		return nil, BadRequest(`"input" needs to be an object when doing a batch call`)
+	}
+	if batchMap == nil {
+		return nil, BadRequest(`"input" needs to be an object when doing a batch call`)
+	}
+	for i := 0; i < count; i++ {
+		if raw, ok := batchMap[strconv.Itoa(i)]; ok {
+			result[i] = parsedInput{raw: raw, present: true}
+		}
+	}
+	return result, nil
+}
+
+func (r *Router) executeCall(
+	req *http.Request,
+	path string,
+	proc *procedure,
+	in parsedInput,
+	batchIndex int,
+	globalMW []MiddlewareFunc,
+	respHeaderMu *sync.Mutex,
+	respHeaders http.Header,
+	cookies *[]*http.Cookie,
+) (any, *Error) {
+	if proc == nil {
+		err := NotFound(fmt.Sprintf(`No procedure found on path %q`, path))
+		r.notifyError(req.Context(), path, err)
+		return nil, err
+	}
+	if !r.methodAllowed(req.Method, proc.procType) {
+		err := MethodNotSupported(fmt.Sprintf(`Unsupported %s-request to %s procedure at path %q`, req.Method, proc.procType, path))
+		r.notifyError(req.Context(), path, err)
+		return nil, err
+	}
+
+	c := &Context{
+		ctx:          req.Context(),
+		req:          req,
+		path:         path,
+		procType:     proc.procType,
+		batchIndex:   batchIndex,
+		rawInput:     in.raw,
+		hasInput:     in.present,
+		superJSON:    r.useSuperJSON,
+		respHeaderMu: respHeaderMu,
+		respHeaders:  respHeaders,
+		cookies:      cookies,
+	}
+
+	res, err := r.executeProcedure(c, proc, globalMW)
+	if err != nil {
+		te := AsError(err)
+		r.notifyError(c.Context(), path, te)
+		return nil, te
+	}
+	return res, nil
+}
+
+func (r *Router) executeProcedure(c *Context, proc *procedure, globalMW []MiddlewareFunc) (res any, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = InternalError(fmt.Sprintf("panic in procedure %s: %v", proc.path, rec))
+		}
+	}()
+
+	h := proc.handler
+	for i := len(proc.middlewares) - 1; i >= 0; i-- {
+		h = proc.middlewares[i](h)
+	}
+	for i := len(globalMW) - 1; i >= 0; i-- {
+		h = globalMW[i](h)
+	}
+	return h(c)
+}
+
+func (r *Router) methodAllowed(method string, procType ProcedureType) bool {
+	switch procType {
+	case ProcedureQuery:
+		if method == http.MethodGet {
+			return true
+		}
+		return r.allowMethodOverride && method == http.MethodPost
+	case ProcedureMutation:
+		return method == http.MethodPost
+	default:
+		return false
+	}
+}
+
+func (r *Router) formatError(err *Error, path string) ErrorShape {
+	shape := buildErrorShape(err, path)
+	if r.errorFormatter != nil {
+		return r.errorFormatter(err, path, shape)
+	}
+	return shape
+}
+
+func (r *Router) notifyError(ctx context.Context, path string, err *Error) {
+	if r.onError != nil {
+		r.onError(ctx, path, err)
+	}
+}
+
+func (r *Router) encodeWireValue(v any) any {
+	if !r.useSuperJSON {
+		return v
+	}
+	jsonVal, meta := EncodeSuperJSON(v)
+	return SuperJSONPayload{JSON: jsonVal, Meta: meta}
+}
+
+func (r *Router) writeTopLevelError(w http.ResponseWriter, req *http.Request, path string, err *Error) {
+	r.notifyError(req.Context(), path, err)
+	shape := r.formatError(err, path)
+	envelope := map[string]any{
+		"error": r.encodeWireValue(shape),
+	}
+	b, _ := json.Marshal(envelope)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(err.HTTPStatus())
+	_, _ = w.Write(b)
+}
+
+type callOutcome struct {
+	data any
+	err  *Error
+}
+
+func (r *Router) serveStandardJSON(
+	w http.ResponseWriter,
+	req *http.Request,
+	isBatch bool,
+	paths []string,
+	procs []*procedure,
+	inputs []parsedInput,
+	globalMW []MiddlewareFunc,
+) {
+	var headerMu sync.Mutex
+	extraHeaders := make(http.Header)
+	var cookies []*http.Cookie
+
+	outcomes := make([]callOutcome, len(paths))
+	if len(paths) == 1 {
+		data, err := r.executeCall(req, paths[0], procs[0], inputs[0], 0, globalMW, &headerMu, extraHeaders, &cookies)
+		outcomes[0] = callOutcome{data: data, err: err}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(paths))
+		for i := range paths {
+			go func(idx int) {
+				defer wg.Done()
+				data, err := r.executeCall(req, paths[idx], procs[idx], inputs[idx], idx, globalMW, &headerMu, extraHeaders, &cookies)
+				outcomes[idx] = callOutcome{data: data, err: err}
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	items := make([]map[string]any, len(outcomes))
+	statusSet := make(map[int]struct{}, len(outcomes))
+	lastStatus := http.StatusOK
+
+	for i, out := range outcomes {
+		if out.err != nil {
+			shape := r.formatError(out.err, paths[i])
+			items[i] = map[string]any{
+				"error": r.encodeWireValue(shape),
+			}
+			st := out.err.HTTPStatus()
+			statusSet[st] = struct{}{}
+			lastStatus = st
+		} else {
+			items[i] = map[string]any{
+				"result": map[string]any{
+					"data": r.encodeWireValue(out.data),
+				},
+			}
+			statusSet[http.StatusOK] = struct{}{}
+			lastStatus = http.StatusOK
+		}
+	}
+
+	httpStatus := lastStatus
+	if len(statusSet) > 1 {
+		httpStatus = http.StatusMultiStatus // 207, exact match with @trpc/server getHTTPStatusCode
+	}
+
+	for k, vals := range extraHeaders {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	for _, ck := range cookies {
+		http.SetCookie(w, ck)
+	}
+	w.Header().Set("Content-Type", "application/json")
+
+	var payload any
+	if isBatch {
+		payload = items
+	} else {
+		payload = items[0]
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		r.writeTopLevelError(w, req, "", InternalError("Failed to marshal tRPC response", err))
+		return
+	}
+	w.WriteHeader(httpStatus)
+	_, _ = w.Write(body)
+}
+
+// serveJSONLStream implements the exact tRPC v11 `application/jsonl` streaming batch protocol
+// consumed by `@trpc/client`'s `httpBatchStreamLink` / `unstable_httpBatchStreamLink`.
+//
+// Wire protocol (verified against @trpc/server v11.17.0 resolveResponse.mjs + jsonl.ts):
+//   - HTTP 200 OK, Content-Type: application/json
+//   - Line 1 (head): SuperJSON-encoded map {"0": [[0], [null, 0, 0]], "1": [[0], [null, 0, 1]], ...}
+//     where [null, 0, idx] declares a CHUNK_VALUE_TYPE_PROMISE (0) resolved by chunk `idx`.
+//   - Subsequent lines (as each procedure goroutine completes, flushed immediately):
+//     SuperJSON-encoded chunk `[idx, 0, [[{"result": {"data": val}}]]]`
+//     or on error: `[idx, 0, [[{"error": errorShape}]]]`
+//     where `0` is PROMISE_STATUS_FULFILLED.
+func (r *Router) serveJSONLStream(
+	w http.ResponseWriter,
+	req *http.Request,
+	paths []string,
+	procs []*procedure,
+	inputs []parsedInput,
+	globalMW []MiddlewareFunc,
+) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+
+	// Build and flush the head line declaring one promise chunk per batch call.
+	head := make(map[string]any, len(paths))
+	for i := range paths {
+		head[strconv.Itoa(i)] = []any{
+			[]any{0},
+			[]any{nil, 0, i},
+		}
+	}
+
+	var writeMu sync.Mutex
+	writeLine := func(v any) {
+		var line []byte
+		var err error
+		if r.useSuperJSON {
+			line, err = MarshalSuperJSON(v)
+		} else {
+			line, err = json.Marshal(v)
+		}
+		if err != nil {
+			return
+		}
+		line = append(line, '\n')
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_, _ = w.Write(line)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	writeLine(head)
+
+	// Execute all batch calls concurrently and stream each result line immediately upon completion.
+	var wg sync.WaitGroup
+	wg.Add(len(paths))
+	for i := range paths {
+		go func(idx int) {
+			defer wg.Done()
+			data, callErr := r.executeCall(req, paths[idx], procs[idx], inputs[idx], idx, globalMW, nil, nil, nil)
+			var entry map[string]any
+			if callErr != nil {
+				shape := r.formatError(callErr, paths[idx])
+				entry = map[string]any{"error": shape}
+			} else {
+				entry = map[string]any{
+					"result": map[string]any{
+						"data": data,
+					},
+				}
+			}
+			// Chunk tuple: [chunkId, PROMISE_STATUS_FULFILLED(0), [[entry]]]
+			chunk := []any{
+				idx,
+				0,
+				[]any{[]any{entry}},
+			}
+			writeLine(chunk)
+		}(i)
+	}
+	wg.Wait()
+}

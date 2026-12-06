@@ -179,11 +179,25 @@ func parseSuperJSONPath(s string, legacyPaths bool) ([]string, error) {
 	return result, nil
 }
 
+type visitKey struct {
+	ptr    uintptr
+	typ    reflect.Type
+	length int
+}
+
+type marshalErrorValue struct {
+	err error
+}
+
+func (e marshalErrorValue) MarshalJSON() ([]byte, error) {
+	return nil, e.err
+}
+
 // EncodeSuperJSON encodes any Go value into a SuperJSON v2 `(jsonVal, meta)` pair.
 // When no special types (Date, BigInt, Undefined, Set, RegExp, NaN/Infinity/-0) are present,
 // `meta` is nil.
 func EncodeSuperJSON(v any) (any, *SuperJSONMeta) {
-	seen := make(map[uintptr]bool)
+	seen := make(map[visitKey]bool)
 	jsonVal, ann := walkEncode(v, seen)
 	if ann == nil {
 		return jsonVal, nil
@@ -247,14 +261,14 @@ func extractNullableTime(rv reflect.Value) (time.Time, bool, bool) {
 //   - []any{"Date"} (leaf annotation)
 //   - []any{"set", map[string]any{...}} (container transformation with nested annotations)
 //   - map[string]any{"a.b": []any{"Date"}} (flattened object/array nested annotations)
-func walkEncode(v any, seen map[uintptr]bool) (any, any) {
+func walkEncode(v any, seen map[visitKey]bool) (any, any) {
 	if v == nil {
 		return nil, nil
 	}
 	return walkValue(reflect.ValueOf(v), seen)
 }
 
-func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
+func walkValue(rv reflect.Value, seen map[visitKey]bool) (any, any) {
 	if !rv.IsValid() {
 		return nil, nil
 	}
@@ -280,12 +294,12 @@ func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
 			}
 			return bi.String(), []any{"bigint"}
 		}
-		ptr := rv.Pointer()
-		if seen[ptr] {
+		key := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if seen[key] {
 			return nil, nil
 		}
-		seen[ptr] = true
-		defer delete(seen, ptr)
+		seen[key] = true
+		defer delete(seen, key)
 		return walkValue(rv.Elem(), seen)
 	}
 
@@ -360,13 +374,17 @@ func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
 			m = ptr.Interface().(json.Marshaler)
 		}
 		b, err := m.MarshalJSON()
-		if err == nil {
-			trimmed := bytes.TrimSpace(b)
-			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-				return nil, nil
-			}
-			return json.RawMessage(trimmed), nil
+		if err != nil {
+			return marshalErrorValue{err: &json.MarshalerError{Type: rt, Err: err}}, nil
 		}
+		trimmed := bytes.TrimSpace(b)
+		if len(trimmed) == 0 {
+			return marshalErrorValue{err: &json.MarshalerError{Type: rt, Err: errors.New("unexpected end of JSON input")}}, nil
+		}
+		if bytes.Equal(trimmed, []byte("null")) {
+			return nil, nil
+		}
+		return json.RawMessage(append([]byte(nil), trimmed...)), nil
 	}
 
 	// Check encoding.TextMarshaler (e.g., uuid.UUID, netip.Addr)
@@ -382,9 +400,10 @@ func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
 			m = ptr.Interface().(encoding.TextMarshaler)
 		}
 		b, err := m.MarshalText()
-		if err == nil {
-			return string(b), nil
+		if err != nil {
+			return marshalErrorValue{err: &json.MarshalerError{Type: rt, Err: err}}, nil
 		}
+		return string(b), nil
 	}
 
 	switch rv.Kind() {
@@ -408,6 +427,9 @@ func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
 		if f == 0 && math.Signbit(f) {
 			return "-0", []any{"number"}
 		}
+		if rv.Kind() == reflect.Float32 {
+			return float32(f), nil
+		}
 		return f, nil
 	case reflect.String:
 		return rv.String(), nil
@@ -422,11 +444,12 @@ func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
 		}
 		ptr := rv.Pointer()
 		if ptr != 0 && rv.Len() > 0 {
-			if seen[ptr] {
+			key := visitKey{ptr: ptr, typ: rt, length: rv.Len()}
+			if seen[key] {
 				return nil, nil
 			}
-			seen[ptr] = true
-			defer delete(seen, ptr)
+			seen[key] = true
+			defer delete(seen, key)
 		}
 		return walkSlice(rv, seen)
 
@@ -439,11 +462,12 @@ func walkValue(rv reflect.Value, seen map[uintptr]bool) (any, any) {
 		}
 		ptr := rv.Pointer()
 		if ptr != 0 {
-			if seen[ptr] {
+			key := visitKey{ptr: ptr, typ: rt}
+			if seen[key] {
 				return nil, nil
 			}
-			seen[ptr] = true
-			defer delete(seen, ptr)
+			seen[key] = true
+			defer delete(seen, key)
 		}
 		return walkMap(rv, seen)
 
@@ -485,7 +509,7 @@ func mergeChildAnnotations(inner map[string]any, key string, childAnn any) map[s
 	return inner
 }
 
-func walkSlice(rv reflect.Value, seen map[uintptr]bool) ([]any, map[string]any) {
+func walkSlice(rv reflect.Value, seen map[visitKey]bool) ([]any, map[string]any) {
 	n := rv.Len()
 	out := make([]any, n)
 	var inner map[string]any
@@ -499,7 +523,7 @@ func walkSlice(rv reflect.Value, seen map[uintptr]bool) ([]any, map[string]any) 
 	return out, inner
 }
 
-func walkMap(rv reflect.Value, seen map[uintptr]bool) (map[string]any, map[string]any) {
+func walkMap(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[string]any) {
 	out := make(map[string]any, rv.Len())
 	var inner map[string]any
 	iter := rv.MapRange()
@@ -634,9 +658,14 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 						taggedSpec = &levelFields[j]
 					}
 				}
-				if taggedCount == 1 && taggedSpec.name == spec.name && spec.tagged {
-					byName[spec.name] = len(fields)
-					fields = append(fields, spec)
+				if taggedCount == 1 {
+					if taggedSpec.name == spec.name && spec.tagged {
+						byName[spec.name] = len(fields)
+						fields = append(fields, spec)
+					}
+				} else {
+					// Ambiguous fields at this depth are dropped and shadow any deeper embedded fields.
+					byName[spec.name] = -1
 				}
 				continue
 			}
@@ -707,7 +736,7 @@ func fieldByIndexSafe(rv reflect.Value, index []int) (reflect.Value, bool) {
 	return cur, true
 }
 
-func walkStruct(rv reflect.Value, seen map[uintptr]bool) (map[string]any, map[string]any) {
+func walkStruct(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[string]any) {
 	specs := collectStructFields(rv.Type())
 	out := make(map[string]any, len(specs))
 	var inner map[string]any
@@ -737,16 +766,11 @@ func walkStruct(rv reflect.Value, seen map[uintptr]bool) (map[string]any, map[st
 
 func formatAsJSONString(v any) any {
 	switch x := v.(type) {
-	case bool:
-		return strconv.FormatBool(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case uint64:
-		return strconv.FormatUint(x, 10)
-	case float64:
-		return strconv.FormatFloat(x, 'g', -1, 64)
-	case string:
-		return x
+	case bool, int64, uint64, float32, float64, string:
+		if b, err := json.Marshal(x); err == nil {
+			return string(b)
+		}
+		return v
 	default:
 		return v
 	}
@@ -782,22 +806,29 @@ func DecodeSuperJSON(raw []byte) (any, error) {
 // When convertRichTypes is false (for json.Unmarshal into Go structs), `"Date"` stays ISO string
 // and `"bigint"` stays string/number while `"undefined"` entries are pruned and `"referentialEqualities"` are applied.
 func decodeSuperJSONValue(top any, convertRichTypes bool) (any, error) {
+	maybeNormalize := func(v any) any {
+		if convertRichTypes {
+			return normalizeNumbers(v)
+		}
+		return v
+	}
+
 	obj, isObj := top.(map[string]any)
 	if !isObj {
-		return normalizeNumbers(top), nil
+		return maybeNormalize(top), nil
 	}
 	jsonPart, hasJSON := obj["json"]
 	if !hasJSON {
-		return normalizeNumbers(top), nil
+		return maybeNormalize(top), nil
 	}
 	// Only treat as SuperJSON envelope if keys are a subset of {"json", "meta"}.
 	for k := range obj {
 		if k != "json" && k != "meta" {
-			return normalizeNumbers(top), nil
+			return maybeNormalize(top), nil
 		}
 	}
 
-	result := normalizeNumbers(jsonPart)
+	result := maybeNormalize(jsonPart)
 	metaRaw, hasMeta := obj["meta"]
 	if !hasMeta || metaRaw == nil {
 		return result, nil
@@ -877,10 +908,13 @@ func normalizeNumbers(v any) any {
 		if i, err := x.Int64(); err == nil {
 			return i
 		}
+		if u, err := strconv.ParseUint(x.String(), 10, 64); err == nil {
+			return u
+		}
 		if f, err := x.Float64(); err == nil {
 			return f
 		}
-		return x.String()
+		return x
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
@@ -1011,10 +1045,14 @@ func untransformSuperJSONValue(val any, ann any, convertRichTypes bool) (any, bo
 			return val, false, nil
 		}
 		if !convertRichTypes {
-			if s == "-0" {
+			switch s {
+			case "-0":
 				return 0.0, false, nil
+			case "NaN", "Infinity", "-Infinity":
+				return nil, false, fmt.Errorf("trpc: superjson non-finite number %q cannot be unmarshaled via JSON", s)
+			default:
+				return val, false, nil
 			}
-			return val, false, nil
 		}
 		switch s {
 		case "NaN":
@@ -1045,9 +1083,6 @@ func untransformSuperJSONValue(val any, ann any, convertRichTypes bool) (any, bo
 	case "set":
 		return val, false, nil
 	case "map":
-		if !convertRichTypes {
-			return val, false, nil
-		}
 		entries, ok := val.([]any)
 		if !ok {
 			return val, false, nil
@@ -1157,7 +1192,22 @@ func getDeep(root any, path []string) (any, bool) {
 	return cur, true
 }
 
+const (
+	maxSuperJSONRefTargets    = 10000    // maximum referentialEqualities target assignments
+	maxSuperJSONExpandedNodes = 100000   // maximum expanded graph nodes after referentialEqualities
+	maxSuperJSONExpandedBytes = 16 << 20 // 16 MiB cap on estimated expanded JSON byte size
+)
+
 func applyReferentialEqualities(plain any, refEq any, legacyPaths bool) (any, error) {
+	targetCount := 0
+	recordTarget := func() error {
+		targetCount++
+		if targetCount > maxSuperJSONRefTargets {
+			return errors.New("trpc: superjson referentialEqualities exceeds maximum target count")
+		}
+		return nil
+	}
+
 	applyMap := func(m map[string]any) error {
 		for repPathStr, targetsRaw := range m {
 			repPath, err := parseSuperJSONPath(repPathStr, legacyPaths)
@@ -1176,6 +1226,9 @@ func applyReferentialEqualities(plain any, refEq any, legacyPaths bool) (any, er
 				ts, ok := t.(string)
 				if !ok {
 					continue
+				}
+				if err := recordTarget(); err != nil {
+					return err
 				}
 				tp, err := parseSuperJSONPath(ts, legacyPaths)
 				if err != nil {
@@ -1202,6 +1255,9 @@ func applyReferentialEqualities(plain any, refEq any, legacyPaths bool) (any, er
 			if rootTargets, ok := r[0].([]any); ok {
 				for _, t := range rootTargets {
 					if ts, ok := t.(string); ok {
+						if err := recordTarget(); err != nil {
+							return nil, err
+						}
 						tp, err := parseSuperJSONPath(ts, legacyPaths)
 						if err != nil {
 							return nil, err
@@ -1224,5 +1280,119 @@ func applyReferentialEqualities(plain any, refEq any, legacyPaths bool) (any, er
 			}
 		}
 	}
+
+	if err := validateExpandedGraph(plain, maxSuperJSONExpandedNodes, maxSuperJSONExpandedBytes); err != nil {
+		return nil, err
+	}
 	return plain, nil
+}
+
+type graphNodeKey struct {
+	ptr    uintptr
+	kind   reflect.Kind
+	length int
+}
+
+type graphCost struct {
+	nodes int64
+	bytes int64
+}
+
+func satAdd(a, b, limit int64) int64 {
+	if a >= limit || b >= limit || a > limit-b {
+		return limit
+	}
+	return a + b
+}
+
+// validateExpandedGraph performs an O(V+E) identity-aware memoized DFS with cycle detection
+// and saturating cost arithmetic to reject cyclic graphs and exponential DAG / string amplification
+// bombs before they reach json.Marshal or application handlers.
+func validateExpandedGraph(root any, maxNodes, maxBytes int64) error {
+	visiting := make(map[graphNodeKey]bool)
+	memo := make(map[graphNodeKey]graphCost)
+	nodeCap := maxNodes + 1
+	byteCap := maxBytes + 1
+
+	var walk func(v any) (graphCost, error)
+	walk = func(v any) (graphCost, error) {
+		switch x := v.(type) {
+		case map[string]any:
+			key := graphNodeKey{ptr: reflect.ValueOf(x).Pointer(), kind: reflect.Map}
+			if visiting[key] {
+				return graphCost{}, errors.New("trpc: superjson referential equality creates a cycle")
+			}
+			if cached, ok := memo[key]; ok {
+				return cached, nil
+			}
+			visiting[key] = true
+			cost := graphCost{nodes: 1, bytes: 2}
+			for k, val := range x {
+				childCost, err := walk(val)
+				if err != nil {
+					return graphCost{}, err
+				}
+				cost.nodes = satAdd(cost.nodes, childCost.nodes, nodeCap)
+				cost.bytes = satAdd(cost.bytes, int64(len(k))+4, byteCap)
+				cost.bytes = satAdd(cost.bytes, childCost.bytes, byteCap)
+				if cost.nodes > maxNodes || cost.bytes > maxBytes {
+					return graphCost{}, errors.New("trpc: superjson referential equality exceeds expansion limit")
+				}
+			}
+			delete(visiting, key)
+			memo[key] = cost
+			return cost, nil
+
+		case []any:
+			if len(x) == 0 {
+				return graphCost{nodes: 1, bytes: 2}, nil
+			}
+			key := graphNodeKey{ptr: reflect.ValueOf(x).Pointer(), kind: reflect.Slice, length: len(x)}
+			if visiting[key] {
+				return graphCost{}, errors.New("trpc: superjson referential equality creates a cycle")
+			}
+			if cached, ok := memo[key]; ok {
+				return cached, nil
+			}
+			visiting[key] = true
+			cost := graphCost{nodes: 1, bytes: 2}
+			for _, elem := range x {
+				childCost, err := walk(elem)
+				if err != nil {
+					return graphCost{}, err
+				}
+				cost.nodes = satAdd(cost.nodes, childCost.nodes, nodeCap)
+				cost.bytes = satAdd(cost.bytes, satAdd(childCost.bytes, 1, byteCap), byteCap)
+				if cost.nodes > maxNodes || cost.bytes > maxBytes {
+					return graphCost{}, errors.New("trpc: superjson referential equality exceeds expansion limit")
+				}
+			}
+			delete(visiting, key)
+			memo[key] = cost
+			return cost, nil
+
+		case string:
+			return graphCost{nodes: 1, bytes: satAdd(int64(len(x)), 2, byteCap)}, nil
+		case json.Number:
+			return graphCost{nodes: 1, bytes: int64(len(x))}, nil
+		case *big.Int:
+			if x == nil {
+				return graphCost{nodes: 1, bytes: 4}, nil
+			}
+			return graphCost{nodes: 1, bytes: satAdd(int64(x.BitLen()/3), 4, byteCap)}, nil
+		case time.Time:
+			return graphCost{nodes: 1, bytes: 26}, nil
+		default:
+			return graphCost{nodes: 1, bytes: 8}, nil
+		}
+	}
+
+	cost, err := walk(root)
+	if err != nil {
+		return err
+	}
+	if cost.nodes > maxNodes || cost.bytes > maxBytes {
+		return errors.New("trpc: superjson referential equality exceeds expansion limit")
+	}
+	return nil
 }

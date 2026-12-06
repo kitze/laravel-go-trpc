@@ -6,12 +6,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -543,5 +547,433 @@ func TestLaravelPackageIntegration(t *testing.T) {
 	got, err := router.Call(context.Background(), "ping", nil)
 	if err != nil || got != "pong" {
 		t.Fatalf("Call got (%v, %v), want (pong, nil)", got, err)
+	}
+}
+
+type failingJSONSecret struct {
+	Token string
+}
+
+func (failingJSONSecret) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("refuse marshal")
+}
+
+type emptyJSONMarshaler struct {
+	Token string
+}
+
+func (emptyJSONMarshaler) MarshalJSON() ([]byte, error) {
+	return nil, nil
+}
+
+type failingTextSecret struct {
+	Token string
+}
+
+func (failingTextSecret) MarshalText() ([]byte, error) {
+	return nil, errors.New("refuse text marshal")
+}
+
+func TestSuperJSONSecurityAndCorrectnessFixes(t *testing.T) {
+	t.Parallel()
+
+	// 1. Exponential DAG bomb via referentialEqualities is rejected immediately.
+	jsonNodes := map[string]any{"n0": []any{"x"}}
+	refEq := map[string]any{}
+	for i := 1; i <= 30; i++ {
+		prev := fmt.Sprintf("n%d", i-1)
+		cur := fmt.Sprintf("n%d", i)
+		jsonNodes[cur] = []any{nil, nil}
+		refEq[prev] = []any{cur + ".0", cur + ".1"}
+	}
+	bombBytes, err := json.Marshal(map[string]any{
+		"json": jsonNodes,
+		"meta": map[string]any{"v": 1, "referentialEqualities": refEq},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	var bombDst map[string]any
+	if err := trpc.UnmarshalSuperJSON(bombBytes, &bombDst); err == nil || !strings.Contains(err.Error(), "expansion limit") {
+		t.Fatalf("expected expansion limit error on DAG bomb, got %v", err)
+	}
+	if _, err := trpc.DecodeSuperJSON(bombBytes); err == nil || !strings.Contains(err.Error(), "expansion limit") {
+		t.Fatalf("DecodeSuperJSON expected expansion limit error on DAG bomb, got %v", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("DAG bomb check took too long: %v", time.Since(start))
+	}
+
+	// 2. Flat large-string amplification via referentialEqualities is rejected.
+	bigStr := strings.Repeat("A", 1<<20) // 1 MiB
+	ampObj := map[string]any{"big": bigStr}
+	targets := make([]any, 0, 20)
+	for i := range 20 {
+		k := fmt.Sprintf("k%d", i)
+		ampObj[k] = nil
+		targets = append(targets, k)
+	}
+	ampBytes, _ := json.Marshal(map[string]any{
+		"json": ampObj,
+		"meta": map[string]any{"v": 1, "referentialEqualities": map[string]any{"big": targets}},
+	})
+	if err := trpc.UnmarshalSuperJSON(ampBytes, &bombDst); err == nil || !strings.Contains(err.Error(), "expansion limit") {
+		t.Fatalf("expected expansion limit error on string amplification, got %v", err)
+	}
+
+	// 3. Direct, indirect, and root cycles are rejected cleanly.
+	cyclePayloads := []string{
+		`{"json":{"a":{"x":1}},"meta":{"v":1,"referentialEqualities":{"a":["a.x"]}}}`,
+		`{"json":{"a":{"x":1},"b":{"x":1}},"meta":{"v":1,"referentialEqualities":{"a":["b.x"],"b":["a.x"]}}}`,
+		`{"json":{"k":null},"meta":{"v":1,"referentialEqualities":[["k"]]}}`,
+	}
+	for _, p := range cyclePayloads {
+		if _, err := trpc.DecodeSuperJSON([]byte(p)); err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("expected cycle error for %s, got %v", p, err)
+		}
+	}
+
+	// Legitimate small acyclic referential equality still works.
+	legitRef := `{"json":{"a":{"v":42},"b":null},"meta":{"v":1,"referentialEqualities":{"a":["b"]}}}`
+	var legitOut struct {
+		A struct{ V int } `json:"a"`
+		B struct{ V int } `json:"b"`
+	}
+	if err := trpc.UnmarshalSuperJSON([]byte(legitRef), &legitOut); err != nil {
+		t.Fatalf("legit refEq failed: %v", err)
+	}
+	if legitOut.A.V != 42 || legitOut.B.V != 42 {
+		t.Fatalf("legit refEq = %+v", legitOut)
+	}
+
+	// 4. Failing / empty json.Marshaler and TextMarshaler return errors instead of reflecting private struct fields.
+	for _, bad := range []any{
+		failingJSONSecret{Token: "top-secret"},
+		emptyJSONMarshaler{Token: "top-secret"},
+		failingTextSecret{Token: "top-secret"},
+	} {
+		b, err := trpc.MarshalSuperJSON(bad)
+		if err == nil {
+			t.Fatalf("MarshalSuperJSON(%T) unexpectedly succeeded: %s", bad, b)
+		}
+		if strings.Contains(string(b), "top-secret") {
+			t.Fatalf("MarshalSuperJSON(%T) leaked secret field", bad)
+		}
+	}
+
+	// 5. Typed uint64 binding preserves exact precision (no float64 rounding), and DecodeSuperJSON handles uint64 + >1e308.
+	u64Input := `{"json":{"id":9223372036854775809,"max":18446744073709551615}}`
+	var u64Dst struct {
+		ID  uint64 `json:"id"`
+		Max uint64 `json:"max"`
+	}
+	if err := trpc.UnmarshalSuperJSON([]byte(u64Input), &u64Dst); err != nil {
+		t.Fatalf("uint64 UnmarshalSuperJSON: %v", err)
+	}
+	if u64Dst.ID != 9223372036854775809 || u64Dst.Max != 18446744073709551615 {
+		t.Fatalf("uint64 precision lost: %+v", u64Dst)
+	}
+	decHuge, err := trpc.DecodeSuperJSON([]byte(`{"json":{"max":18446744073709551615,"huge":1e400}}`))
+	if err != nil {
+		t.Fatalf("DecodeSuperJSON huge: %v", err)
+	}
+	hm := decHuge.(map[string]any)
+	if u, ok := hm["max"].(uint64); !ok || u != 18446744073709551615 {
+		t.Fatalf("DecodeSuperJSON max = %T(%v), want uint64(MaxUint64)", hm["max"], hm["max"])
+	}
+	if num, ok := hm["huge"].(json.Number); !ok || num.String() != "1e400" {
+		t.Fatalf("DecodeSuperJSON huge = %T(%v), want json.Number(1e400)", hm["huge"], hm["huge"])
+	}
+
+	// 6. Struct+first-field pointer and prefix re-slice do not trigger false cycles.
+	type Inner struct {
+		X int `json:"x"`
+	}
+	type Holder struct {
+		First Inner  `json:"first"`
+		Ptr   *Inner `json:"ptr"`
+	}
+	h := Holder{First: Inner{X: 7}}
+	h.Ptr = &h.First
+	hb, err := trpc.MarshalSuperJSON(&h)
+	if err != nil {
+		t.Fatalf("MarshalSuperJSON(&h): %v", err)
+	}
+	if !strings.Contains(string(hb), `"ptr":{"x":7}`) {
+		t.Fatalf("false cycle dropped first-field pointer: %s", hb)
+	}
+	prefixSlice := make([]any, 2)
+	prefixSlice[0] = 1
+	prefixSlice[1] = prefixSlice[:1]
+	pb, err := trpc.MarshalSuperJSON(prefixSlice)
+	if err != nil {
+		t.Fatalf("MarshalSuperJSON(prefixSlice): %v", err)
+	}
+	if !strings.Contains(string(pb), `[1,[1]]`) {
+		t.Fatalf("false cycle dropped prefix re-slice: %s", pb)
+	}
+
+	// 7. float32 preservation, ,string parity, and ambiguous embedded field shadowing.
+	type E1 struct{ ID int }
+	type E2 struct{ ID int }
+	type Deep struct{ ID int }
+	type WrapDeep struct{ Deep }
+	type FormattingTest struct {
+		F32    float32 `json:"f32"`
+		F32Str float32 `json:"f32s,string"`
+		F64Str float64 `json:"f64s,string"`
+		StrStr string  `json:"ss,string"`
+		E1
+		E2
+		WrapDeep
+	}
+	ft := FormattingTest{
+		F32:      0.1,
+		F32Str:   0.1,
+		F64Str:   1000000,
+		StrStr:   "foo",
+		E1:       E1{ID: 1},
+		E2:       E2{ID: 2},
+		WrapDeep: WrapDeep{Deep: Deep{ID: 99}},
+	}
+	ftBytes, err := trpc.MarshalSuperJSON(ft)
+	if err != nil {
+		t.Fatalf("MarshalSuperJSON(ft): %v", err)
+	}
+	wantJSON, _ := json.Marshal(ft)
+	var ftEnv struct {
+		JSON json.RawMessage `json:"json"`
+	}
+	if err := json.Unmarshal(ftBytes, &ftEnv); err != nil {
+		t.Fatal(err)
+	}
+	if string(ftEnv.JSON) != string(wantJSON) {
+		t.Fatalf("SuperJSON formatting diverged from encoding/json:\n got: %s\nwant: %s", ftEnv.JSON, wantJSON)
+	}
+
+	// 8. UnmarshalSuperJSON supports all-string-key SuperJSON "map" and gives clear error on NaN.
+	mapPayload := `{"json":{"scores":[["alice",10],["bob",20]]},"meta":{"v":1,"values":{"scores":["map"]}}}`
+	var mapDst struct {
+		Scores map[string]int `json:"scores"`
+	}
+	if err := trpc.UnmarshalSuperJSON([]byte(mapPayload), &mapDst); err != nil {
+		t.Fatalf("UnmarshalSuperJSON map: %v", err)
+	}
+	if mapDst.Scores["alice"] != 10 || mapDst.Scores["bob"] != 20 {
+		t.Fatalf("UnmarshalSuperJSON map = %+v", mapDst.Scores)
+	}
+	nanPayload := `{"json":{"v":"NaN"},"meta":{"v":1,"values":{"v":["number"]}}}`
+	var nanDst struct{ V float64 }
+	if err := trpc.UnmarshalSuperJSON([]byte(nanPayload), &nanDst); err == nil || !strings.Contains(err.Error(), "non-finite") {
+		t.Fatalf("expected non-finite error for NaN in UnmarshalSuperJSON, got %v", err)
+	}
+}
+
+type unwrappedRecorder struct {
+	w       *httptest.ResponseRecorder
+	flushed atomic.Int32
+}
+
+func (u *unwrappedRecorder) Header() http.Header         { return u.w.Header() }
+func (u *unwrappedRecorder) WriteHeader(statusCode int)  { u.w.WriteHeader(statusCode) }
+func (u *unwrappedRecorder) Write(p []byte) (int, error) { return u.w.Write(p) }
+func (u *unwrappedRecorder) Unwrap() http.ResponseWriter { return &countingFlusher{w: u.w, flushed: &u.flushed} }
+
+type countingFlusher struct {
+	w       *httptest.ResponseRecorder
+	flushed *atomic.Int32
+}
+
+func (c *countingFlusher) Header() http.Header         { return c.w.Header() }
+func (c *countingFlusher) WriteHeader(statusCode int)  { c.w.WriteHeader(statusCode) }
+func (c *countingFlusher) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *countingFlusher) Flush()                      { c.flushed.Add(1); c.w.Flush() }
+
+func TestHTTPCSRFErrorRedactionRacesAndStreamingHardening(t *testing.T) {
+	t.Parallel()
+
+	var hookMu sync.Mutex
+	var hookErrs []*trpc.Error
+
+	sharedSentinel := &trpc.Error{Code: trpc.CodeForbidden}
+
+	r := trpc.NewRouter(trpc.WithOnError(func(_ context.Context, _ string, err *trpc.Error) {
+		hookMu.Lock()
+		hookErrs = append(hookErrs, err)
+		hookMu.Unlock()
+	}))
+
+	r.Mutation("account.toggle", func(c *trpc.Context) (any, error) {
+		return map[string]bool{"ok": true}, nil
+	})
+	r.Query("db.fail", func(c *trpc.Context) (any, error) {
+		return nil, errors.New("postgres://admin:supersecret@db.internal/prod")
+	})
+	r.Query("panic.leak", func(c *trpc.Context) (any, error) {
+		panic("dsn=secret-panic-value")
+	})
+	r.Query("sentinel.denied", func(c *trpc.Context) (any, error) {
+		return nil, sharedSentinel
+	})
+	r.Query("bad.marshal", func(c *trpc.Context) (any, error) {
+		return failingJSONSecret{Token: "never-expose"}, nil
+	})
+	r.Query("cookie.stream", func(c *trpc.Context) (any, error) {
+		committed := c.ResponseCommitted()
+		c.SetCookie(&http.Cookie{Name: "sid", Value: "abc"})
+		return map[string]bool{"committed": committed}, nil
+	})
+
+	srv := httptest.NewServer(r.HTTPHandler("/api/trpc"))
+	t.Cleanup(srv.Close)
+
+	// 1. Headerless POST (empty body & JSON body) and bogus prefix Content-Type must be rejected with 415.
+	for _, tc := range []struct {
+		name string
+		ct   string
+		body string
+	}{
+		{"empty-ct-with-body", "", `{"json":{"enabled":false}}`},
+		{"empty-ct-empty-body", "", ``},
+		{"prefix-bypass", "application/jsonx", `{}`},
+		{"text-plain", "text/plain", `{}`},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/trpc/account.toggle", strings.NewReader(tc.body))
+		if tc.ct != "" {
+			req.Header.Set("Content-Type", tc.ct)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnsupportedMediaType {
+			t.Fatalf("%s status = %d, want 415", tc.name, resp.StatusCode)
+		}
+	}
+	// Proper application/json; charset=utf-8 succeeds.
+	okReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/trpc/account.toggle", nil)
+	okReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid JSON POST status = %d, want 200", okResp.StatusCode)
+	}
+
+	// 2. Raw unknown errors and panics are redacted on the wire, while Cause reaches WithOnError.
+	for _, path := range []string{"db.fail", "panic.leak"} {
+		resp, err := http.Get(srv.URL + "/api/trpc/" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("%s status = %d, want 500", path, resp.StatusCode)
+		}
+		if strings.Contains(string(body), "supersecret") || strings.Contains(string(body), "secret-panic-value") {
+			t.Fatalf("%s leaked internal details on wire: %s", path, body)
+		}
+		if !strings.Contains(string(body), `"Internal server error"`) {
+			t.Fatalf("%s missing generic message: %s", path, body)
+		}
+	}
+	hookMu.Lock()
+	var sawDBCause, sawPanicCause bool
+	for _, he := range hookErrs {
+		if he.Cause != nil && strings.Contains(he.Cause.Error(), "supersecret") {
+			sawDBCause = true
+		}
+		if he.Cause != nil && strings.Contains(he.Cause.Error(), "secret-panic-value") {
+			sawPanicCause = true
+		}
+	}
+	hookMu.Unlock()
+	if !sawDBCause || !sawPanicCause {
+		t.Fatalf("WithOnError missing causes: db=%v panic=%v", sawDBCause, sawPanicCause)
+	}
+
+	// 3. Shared sentinel *Error is never mutated by concurrent AsError calls or WithData.
+	respBatch, err := http.Get(srv.URL + "/api/trpc/sentinel.denied,sentinel.denied,sentinel.denied?batch=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBatch.Body.Close()
+	if sharedSentinel.Message != "" {
+		t.Fatalf("sharedSentinel.Message was mutated to %q", sharedSentinel.Message)
+	}
+	withExtra := sharedSentinel.WithData("requestId", "r1")
+	if sharedSentinel.Data != nil || withExtra.Data["requestId"] != "r1" {
+		t.Fatalf("WithData mutated receiver: sentinel=%+v copy=%+v", sharedSentinel.Data, withExtra.Data)
+	}
+
+	// 4. JSONL stream: marshal failure emits error chunk for same idx, wrapped ResponseWriter flushes, and SetCookie triggers onError.
+	rec := httptest.NewRecorder()
+	wrapped := &unwrappedRecorder{w: rec}
+	streamReq := httptest.NewRequest(http.MethodGet, "/api/trpc/bad.marshal,cookie.stream?batch=1", nil)
+	streamReq.Header.Set("trpc-accept", "application/jsonl")
+	r.HTTPHandler("/api/trpc").ServeHTTP(wrapped, streamReq)
+
+	if wrapped.flushed.Load() < 3 {
+		t.Fatalf("expected ResponseController.Flush to flush head + 2 chunks via Unwrap(), got %d", wrapped.flushed.Load())
+	}
+	var streamLines []string
+	sc := bufio.NewScanner(strings.NewReader(rec.Body.String()))
+	for sc.Scan() {
+		if l := strings.TrimSpace(sc.Text()); l != "" {
+			streamLines = append(streamLines, l)
+		}
+	}
+	if len(streamLines) != 3 {
+		t.Fatalf("expected 3 JSONL lines (head + 2 chunks incl. error chunk), got %d:\n%s", len(streamLines), rec.Body.String())
+	}
+	var sawChunk0Err, sawChunk1Committed bool
+	for _, l := range streamLines[1:] {
+		dec, err := trpc.DecodeSuperJSON([]byte(l))
+		if err != nil {
+			t.Fatalf("decode stream line %s: %v", l, err)
+		}
+		arr := dec.([]any)
+		idx := arr[0].(int64)
+		entry := arr[2].([]any)[0].([]any)[0].(map[string]any)
+		if idx == 0 {
+			if errObj, ok := entry["error"].(map[string]any); ok && errObj["code"] == int64(-32603) {
+				sawChunk0Err = true
+			}
+		} else if idx == 1 {
+			data := entry["result"].(map[string]any)["data"].(map[string]any)
+			if committed, _ := data["committed"].(bool); committed {
+				sawChunk1Committed = true
+			}
+		}
+	}
+	if !sawChunk0Err || !sawChunk1Committed {
+		t.Fatalf("JSONL stream checks failed: chunk0Err=%v chunk1Committed=%v\nbody:\n%s", sawChunk0Err, sawChunk1Committed, rec.Body.String())
+	}
+	hookMu.Lock()
+	var sawCookieDrop bool
+	for _, he := range hookErrs {
+		if strings.Contains(he.Message, "SetCookie") && strings.Contains(he.Message, "committed") {
+			sawCookieDrop = true
+		}
+	}
+	hookMu.Unlock()
+	if !sawCookieDrop {
+		t.Fatalf("expected WithOnError notification when SetCookie dropped on committed stream")
+	}
+
+	// 5. writeTopLevelError fallback produces valid JSON on unmarshalable custom ErrorFormatter.
+	badFmtRouter := trpc.NewRouter(trpc.WithErrorFormatter(func(_ *trpc.Error, _ string, shape trpc.ErrorShape) trpc.ErrorShape {
+		shape.Data["bad"] = make(chan int)
+		return shape
+	}))
+	badRec := httptest.NewRecorder()
+	badFmtRouter.HTTPHandler("/api/trpc").ServeHTTP(badRec, httptest.NewRequest(http.MethodDelete, "/api/trpc/x", nil))
+	if badRec.Code != http.StatusInternalServerError || !json.Valid(badRec.Body.Bytes()) {
+		t.Fatalf("writeTopLevelError fallback invalid: status=%d body=%q", badRec.Code, badRec.Body.String())
 	}
 }

@@ -40,6 +40,7 @@ type Context struct {
 	respHeaderMu  *sync.Mutex
 	respHeaders   http.Header
 	cookies       *[]*http.Cookie
+	onDropped     func(c *Context, op, name string)
 }
 
 // Context returns the request's context.Context.
@@ -144,9 +145,20 @@ func (c *Context) Get(key string) (any, bool) {
 	return v, ok
 }
 
-// SetHeader sets a response header (effective on non-streaming responses and pre-stream middleware).
+// ResponseCommitted reports whether HTTP headers have already been written for this call
+// (for example, during a JSONL streaming batch where SetHeader/AddHeader/SetCookie cannot
+// modify the HTTP response headers).
+func (c *Context) ResponseCommitted() bool {
+	return c.respHeaders == nil && c.req != nil
+}
+
+// SetHeader sets a response header (effective on non-streaming responses only; ignored with an
+// onError notification if ResponseCommitted() is true on a streaming JSONL response).
 func (c *Context) SetHeader(key, value string) {
 	if c.respHeaders == nil {
+		if c.onDropped != nil {
+			c.onDropped(c, "SetHeader", key)
+		}
 		return
 	}
 	if c.respHeaderMu != nil {
@@ -156,9 +168,13 @@ func (c *Context) SetHeader(key, value string) {
 	c.respHeaders.Set(key, value)
 }
 
-// AddHeader appends a response header.
+// AddHeader appends a response header (effective on non-streaming responses only; ignored with an
+// onError notification if ResponseCommitted() is true on a streaming JSONL response).
 func (c *Context) AddHeader(key, value string) {
 	if c.respHeaders == nil {
+		if c.onDropped != nil {
+			c.onDropped(c, "AddHeader", key)
+		}
 		return
 	}
 	if c.respHeaderMu != nil {
@@ -168,9 +184,17 @@ func (c *Context) AddHeader(key, value string) {
 	c.respHeaders.Add(key, value)
 }
 
-// SetCookie attaches a Set-Cookie header to the response.
+// SetCookie attaches a Set-Cookie header to the response (effective on non-streaming responses
+// only; ignored with an onError notification if ResponseCommitted() is true on a streaming JSONL
+// response).
 func (c *Context) SetCookie(cookie *http.Cookie) {
-	if cookie == nil || c.cookies == nil {
+	if cookie == nil {
+		return
+	}
+	if c.cookies == nil {
+		if c.onDropped != nil {
+			c.onDropped(c, "SetCookie", cookie.Name)
+		}
 		return
 	}
 	if c.respHeaderMu != nil {

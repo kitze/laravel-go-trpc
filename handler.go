@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,9 +204,11 @@ func (r *Router) parseInputs(req *http.Request, query url.Values, isBatch bool, 
 		}
 		bodyBytes = []byte(rawInput)
 	} else {
-		// POST request: check Content-Type if a non-empty body is present.
-		ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
-		if ct != "" && !strings.HasPrefix(ct, "application/json") {
+		// POST request: require an explicit application/json media type (including empty-body
+		// calls) to prevent browser simple-request / headerless-Blob CSRF bypasses.
+		rawCT := strings.TrimSpace(req.Header.Get("Content-Type"))
+		mediaType, _, parseErr := mime.ParseMediaType(rawCT)
+		if parseErr != nil || !strings.EqualFold(mediaType, "application/json") {
 			return nil, NewError(CodeUnsupportedMediaType, fmt.Sprintf(`Unsupported content-type %q`, req.Header.Get("Content-Type")))
 		}
 		if req.Body == nil {
@@ -279,6 +283,15 @@ func (r *Router) executeCall(
 		return nil, err
 	}
 
+	var onDropped func(c *Context, op, name string)
+	if respHeaders == nil && req != nil {
+		onDropped = func(ctx *Context, op, name string) {
+			r.notifyError(ctx.Context(), path, InternalError(
+				fmt.Sprintf("%s(%q) ignored: streaming response headers already committed", op, name),
+			))
+		}
+	}
+
 	c := &Context{
 		ctx:          req.Context(),
 		req:          req,
@@ -291,6 +304,7 @@ func (r *Router) executeCall(
 		respHeaderMu: respHeaderMu,
 		respHeaders:  respHeaders,
 		cookies:      cookies,
+		onDropped:    onDropped,
 	}
 
 	res, err := r.executeProcedure(c, proc, globalMW)
@@ -305,7 +319,14 @@ func (r *Router) executeCall(
 func (r *Router) executeProcedure(c *Context, proc *procedure, globalMW []MiddlewareFunc) (res any, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			err = InternalError(fmt.Sprintf("panic in procedure %s: %v", proc.path, rec))
+			cause, ok := rec.(error)
+			if !ok {
+				cause = fmt.Errorf("%v", rec)
+			}
+			err = InternalError(
+				"Internal server error",
+				fmt.Errorf("panic in procedure %s: %w\n%s", proc.path, cause, debug.Stack()),
+			)
 		}
 	}()
 
@@ -361,9 +382,19 @@ func (r *Router) writeTopLevelError(w http.ResponseWriter, req *http.Request, pa
 	envelope := map[string]any{
 		"error": r.encodeWireValue(shape),
 	}
-	b, _ := json.Marshal(envelope)
+	b, mErr := json.Marshal(envelope)
+	status := err.HTTPStatus()
+	if mErr != nil {
+		r.notifyError(req.Context(), path, InternalError("Failed to marshal error envelope", mErr))
+		if r.useSuperJSON {
+			b = []byte(`{"error":{"json":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}}`)
+		} else {
+			b = []byte(`{"error":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}`)
+		}
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(err.HTTPStatus())
+	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
 
@@ -478,7 +509,7 @@ func (r *Router) serveJSONLStream(
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
-	flusher, _ := w.(http.Flusher)
+	rc := http.NewResponseController(w)
 
 	// Build and flush the head line declaring one promise chunk per batch call.
 	head := make(map[string]any, len(paths))
@@ -489,28 +520,44 @@ func (r *Router) serveJSONLStream(
 		}
 	}
 
-	var writeMu sync.Mutex
-	writeLine := func(v any) {
-		var line []byte
-		var err error
+	marshalLine := func(v any) ([]byte, error) {
 		if r.useSuperJSON {
-			line, err = MarshalSuperJSON(v)
-		} else {
-			line, err = json.Marshal(v)
+			return MarshalSuperJSON(v)
 		}
-		if err != nil {
-			return
-		}
+		return json.Marshal(v)
+	}
+
+	var writeMu sync.Mutex
+	writeRawLine := func(line []byte) {
 		line = append(line, '\n')
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_, _ = w.Write(line)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		_ = rc.Flush()
 	}
 
-	writeLine(head)
+	if headLine, err := marshalLine(head); err == nil {
+		writeRawLine(headLine)
+	}
+
+	writeChunk := func(idx int, path string, v any) {
+		line, err := marshalLine(v)
+		if err != nil {
+			te := InternalError("Failed to marshal tRPC response", err)
+			r.notifyError(req.Context(), path, te)
+			shape := r.formatError(te, path)
+			fallback := []any{idx, 0, []any{[]any{map[string]any{"error": shape}}}}
+			if line, err = marshalLine(fallback); err != nil {
+				rawChunk := fmt.Sprintf(`[%d,0,[[{"error":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}]]]`, idx)
+				if r.useSuperJSON {
+					line = []byte(`{"json":` + rawChunk + `}`)
+				} else {
+					line = []byte(rawChunk)
+				}
+			}
+		}
+		writeRawLine(line)
+	}
 
 	// Execute all batch calls concurrently and stream each result line immediately upon completion.
 	var wg sync.WaitGroup
@@ -536,7 +583,7 @@ func (r *Router) serveJSONLStream(
 				0,
 				[]any{[]any{entry}},
 			}
-			writeLine(chunk)
+			writeChunk(idx, paths[idx], chunk)
 		}(i)
 	}
 	wg.Wait()

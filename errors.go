@@ -163,13 +163,19 @@ func (e *Error) HTTPStatus() int {
 	return e.Code.HTTPStatus()
 }
 
-// WithData attaches an extra key-value pair to the error's `data` envelope.
+// WithData returns a shallow copy of e with an extra key-value pair attached to its `data` envelope.
+// Shared sentinel *Error values are never mutated in place.
 func (e *Error) WithData(key string, val any) *Error {
-	if e.Data == nil {
-		e.Data = make(map[string]any)
+	if e == nil {
+		return nil
 	}
-	e.Data[key] = val
-	return e
+	cp := *e
+	cp.Data = make(map[string]any, len(e.Data)+1)
+	for k, v := range e.Data {
+		cp.Data[k] = v
+	}
+	cp.Data[key] = val
+	return &cp
 }
 
 // NewError creates a new tRPC Error with the given code and message.
@@ -220,23 +226,29 @@ func InternalError(message string, cause ...error) *Error {
 }
 
 // AsError extracts a *Error from err, wrapping any unknown error as INTERNAL_SERVER_ERROR.
+// Unknown errors receive a generic public message ("Internal server error") with the original
+// error preserved in Cause for WithOnError / WithErrorFormatter hooks.
 func AsError(err error) *Error {
 	if err == nil {
 		return nil
 	}
 	var te *Error
 	if errors.As(err, &te) && te != nil {
-		if te.Code == "" {
-			te.Code = CodeInternalServerError
-		}
-		if te.Message == "" {
-			te.Message = te.Error()
+		if te.Code == "" || te.Message == "" {
+			cp := *te
+			if cp.Code == "" {
+				cp.Code = CodeInternalServerError
+			}
+			if cp.Message == "" {
+				cp.Message = cp.Error()
+			}
+			return &cp
 		}
 		return te
 	}
 	return &Error{
 		Code:    CodeInternalServerError,
-		Message: err.Error(),
+		Message: "Internal server error",
 		Cause:   err,
 	}
 }

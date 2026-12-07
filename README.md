@@ -220,6 +220,9 @@ go get github.com/kitze/laravel-go-trpc
 - Full tRPC v11 wire protocol: single calls, `httpBatchLink` JSON arrays, and `unstable_httpBatchStreamLink` (`application/jsonl`) streaming batches.
 - Native SuperJSON encoder/decoder supporting `Date`, `BigInt`, `undefined`, `Map`, `Set`, and escaped dotted keys.
 - Generic typed procedure helpers (`QueryTyped`, `MutationTyped`), nested router groups, middleware, and spec-accurate `TRPCClientError` shapes.
+- `ErrorName` metadata preservation on `*TRPCError` (`WithErrorName`, `NamedError`, `ExtractErrorName`) and `WithErrorDataFormatter` for injecting domain error names, Zod-style field errors, and request context metadata into wire `error.data` (v0.2.0).
+- Typed sentinel/domain error mapper (`NewErrorMapper`, `Map`, `MapNamed`, `MapType[T]`, `MapError`, `WithErrorMapper`, `WithErrorMapFunc`) mapping Go errors cleanly to tRPC error codes (v0.2.0).
+- Concurrency-safe cookie/header `ResponseEffects` & CSRF/Origin hooks (`WithCSRFHook`, `NewCSRFHook`, `WithRequestHook`, `WithResponseEffectsHook`, `WithResponseEffect`, `c.ClearCookie`, `c.DeleteHeader`, `c.Effects()`, `c.AddResponseEffect`) across single and batched calls (v0.2.0).
 - Wire-compatibility tested end-to-end against real `@trpc/client` v11.17.0 and `superjson` v2.2.6.
 
 ## Quick Start
@@ -248,6 +251,47 @@ func Options() laravel.Options {
 		},
 	}
 }
+```
+
+### Error Mapping, ErrorName & ErrorDataFormatter (v0.2.0)
+
+```go
+mapper := trpc.NewErrorMapper().
+	MapNamed(pgx.ErrNoRows, trpc.CodeNotFound, "NotFoundError", "Record not found").
+	MapNamed(auth.ErrUnauthorized, trpc.CodeUnauthorized, "AuthenticationError")
+
+r := trpc.NewRouter(
+	trpc.WithBasePath("/api/trpc"),
+	trpc.WithErrorMapper(mapper),
+	trpc.WithErrorDataFormatter(func(ctx context.Context, err *trpc.TRPCError, path string, data map[string]any) map[string]any {
+		if reqID := requestIDFromContext(ctx); reqID != "" {
+			data["requestId"] = reqID
+		}
+		return data
+	}),
+)
+```
+
+### Cookie, Header & CSRF Response Effects (v0.2.0)
+
+```go
+r := trpc.NewRouter(
+	trpc.WithBasePath("/api/trpc"),
+	trpc.WithCSRFHook(trpc.NewCSRFHook(trpc.CSRFConfig{
+		AllowedOrigins: []string{"https://app.example.com"},
+		AllowSameHost:  true,
+		CookieName:     "anti_csrf",
+		HeaderName:     "X-CSRF-Token",
+		ErrorHeader:    trpc.HeaderCSRFError,
+		ErrorCode:      trpc.CodeUnauthorized,
+	})),
+)
+
+r.Mutation("auth.logout", func(c *trpc.Context) (any, error) {
+	c.ClearCookie("session")
+	c.SetHeader("X-Session-Cleared", "1")
+	return map[string]bool{"ok": true}, nil
+})
 ```
 
 ## Verification

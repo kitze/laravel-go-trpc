@@ -40,19 +40,19 @@ func TestSuperJSONEncodeDecodeComplex(t *testing.T) {
 	}
 	type Item struct {
 		Embedded
-		CreatedAt time.Time      `json:"createdAt"`
-		UpdatedAt *time.Time     `json:"updatedAt"`
-		DeletedAt *time.Time     `json:"deletedAt"`
-		NullTime  sql.NullTime   `json:"nullTime"`
-		NullEmpty sql.NullTime   `json:"nullEmpty"`
-		Amount    *big.Int       `json:"amount"`
-		Optional  trpc.Undefined `json:"optional"`
+		CreatedAt time.Time       `json:"createdAt"`
+		UpdatedAt *time.Time      `json:"updatedAt"`
+		DeletedAt *time.Time      `json:"deletedAt"`
+		NullTime  sql.NullTime    `json:"nullTime"`
+		NullEmpty sql.NullTime    `json:"nullEmpty"`
+		Amount    *big.Int        `json:"amount"`
+		Optional  trpc.Undefined  `json:"optional"`
 		RawMeta   json.RawMessage `json:"rawMeta"`
-		EmptyList []string       `json:"emptyList"`
-		NilList   []string       `json:"nilList"`
-		DottedMap map[string]any `json:"dottedMap"`
-		Hidden    string         `json:"-"`
-		Omitted   string         `json:"omitted,omitempty"`
+		EmptyList []string        `json:"emptyList"`
+		NilList   []string        `json:"nilList"`
+		DottedMap map[string]any  `json:"dottedMap"`
+		Hidden    string          `json:"-"`
+		Omitted   string          `json:"omitted,omitempty"`
 	}
 
 	item := Item{
@@ -68,8 +68,8 @@ func TestSuperJSONEncodeDecodeComplex(t *testing.T) {
 		EmptyList: []string{},
 		NilList:   nil,
 		DottedMap: map[string]any{
-			"a.b":  ts,
-			`c\d`:  trpc.BigIntFromInt64(99),
+			"a.b":   ts,
+			`c\d`:   trpc.BigIntFromInt64(99),
 			"plain": "ok",
 		},
 		Hidden:  "secret",
@@ -778,7 +778,9 @@ type unwrappedRecorder struct {
 func (u *unwrappedRecorder) Header() http.Header         { return u.w.Header() }
 func (u *unwrappedRecorder) WriteHeader(statusCode int)  { u.w.WriteHeader(statusCode) }
 func (u *unwrappedRecorder) Write(p []byte) (int, error) { return u.w.Write(p) }
-func (u *unwrappedRecorder) Unwrap() http.ResponseWriter { return &countingFlusher{w: u.w, flushed: &u.flushed} }
+func (u *unwrappedRecorder) Unwrap() http.ResponseWriter {
+	return &countingFlusher{w: u.w, flushed: &u.flushed}
+}
 
 type countingFlusher struct {
 	w       *httptest.ResponseRecorder

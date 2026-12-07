@@ -28,19 +28,17 @@ type MiddlewareFunc func(next HandlerFunc) HandlerFunc
 
 // Context carries request state, parsed input, and response helpers for a single tRPC call.
 type Context struct {
-	ctx           context.Context
-	req           *http.Request
-	path          string
-	procType      ProcedureType
-	batchIndex    int
-	rawInput      json.RawMessage
-	hasInput      bool
-	superJSON     bool
-	values        map[string]any
-	respHeaderMu  *sync.Mutex
-	respHeaders   http.Header
-	cookies       *[]*http.Cookie
-	onDropped     func(c *Context, op, name string)
+	ctx        context.Context
+	req        *http.Request
+	path       string
+	procType   ProcedureType
+	batchIndex int
+	rawInput   json.RawMessage
+	hasInput   bool
+	superJSON  bool
+	values     map[string]any
+	effects    *ResponseEffects
+	onDropped  func(c *Context, op, name string)
 }
 
 // Context returns the request's context.Context.
@@ -149,39 +147,50 @@ func (c *Context) Get(key string) (any, bool) {
 // (for example, during a JSONL streaming batch where SetHeader/AddHeader/SetCookie cannot
 // modify the HTTP response headers).
 func (c *Context) ResponseCommitted() bool {
-	return c.respHeaders == nil && c.req != nil
+	return c.effects == nil && c.req != nil
+}
+
+// Effects returns the request-scoped, concurrency-safe ResponseEffects collector
+// shared across single and batched non-streaming HTTP calls (nil on streaming JSONL
+// calls after headers are committed or direct in-process Call invocations).
+func (c *Context) Effects() *ResponseEffects {
+	return c.effects
 }
 
 // SetHeader sets a response header (effective on non-streaming responses only; ignored with an
 // onError notification if ResponseCommitted() is true on a streaming JSONL response).
 func (c *Context) SetHeader(key, value string) {
-	if c.respHeaders == nil {
+	if c.effects == nil {
 		if c.onDropped != nil {
 			c.onDropped(c, "SetHeader", key)
 		}
 		return
 	}
-	if c.respHeaderMu != nil {
-		c.respHeaderMu.Lock()
-		defer c.respHeaderMu.Unlock()
-	}
-	c.respHeaders.Set(key, value)
+	c.effects.SetHeader(key, value)
 }
 
 // AddHeader appends a response header (effective on non-streaming responses only; ignored with an
 // onError notification if ResponseCommitted() is true on a streaming JSONL response).
 func (c *Context) AddHeader(key, value string) {
-	if c.respHeaders == nil {
+	if c.effects == nil {
 		if c.onDropped != nil {
 			c.onDropped(c, "AddHeader", key)
 		}
 		return
 	}
-	if c.respHeaderMu != nil {
-		c.respHeaderMu.Lock()
-		defer c.respHeaderMu.Unlock()
+	c.effects.AddHeader(key, value)
+}
+
+// DeleteHeader deletes a response header before headers are written (effective on
+// non-streaming responses only; ignored with an onError notification if ResponseCommitted()).
+func (c *Context) DeleteHeader(key string) {
+	if c.effects == nil {
+		if c.onDropped != nil {
+			c.onDropped(c, "DeleteHeader", key)
+		}
+		return
 	}
-	c.respHeaders.Add(key, value)
+	c.effects.DelHeader(key)
 }
 
 // SetCookie attaches a Set-Cookie header to the response (effective on non-streaming responses
@@ -191,17 +200,44 @@ func (c *Context) SetCookie(cookie *http.Cookie) {
 	if cookie == nil {
 		return
 	}
-	if c.cookies == nil {
+	if c.effects == nil {
 		if c.onDropped != nil {
 			c.onDropped(c, "SetCookie", cookie.Name)
 		}
 		return
 	}
-	if c.respHeaderMu != nil {
-		c.respHeaderMu.Lock()
-		defer c.respHeaderMu.Unlock()
+	c.effects.SetCookie(cookie)
+}
+
+// ClearCookie queues an expired Set-Cookie header to clear name (effective on non-streaming
+// responses only; ignored with an onError notification if ResponseCommitted()).
+func (c *Context) ClearCookie(name string, opts ...func(*http.Cookie)) {
+	if strings.TrimSpace(name) == "" {
+		return
 	}
-	*c.cookies = append(*c.cookies, cookie)
+	if c.effects == nil {
+		if c.onDropped != nil {
+			c.onDropped(c, "ClearCookie", name)
+		}
+		return
+	}
+	c.effects.ClearCookie(name, opts...)
+}
+
+// AddResponseEffect registers a custom ResponseEffect mutator invoked right before HTTP
+// headers are written (effective on non-streaming responses only; ignored with an onError
+// notification if ResponseCommitted()).
+func (c *Context) AddResponseEffect(fn ResponseEffect) {
+	if fn == nil {
+		return
+	}
+	if c.effects == nil {
+		if c.onDropped != nil {
+			c.onDropped(c, "AddResponseEffect", "")
+		}
+		return
+	}
+	c.effects.AddEffect(fn)
 }
 
 type procedure struct {
@@ -216,6 +252,12 @@ type ErrorHook func(ctx context.Context, path string, err *Error)
 
 // ErrorFormatter customizes the wire ErrorShape before serialization.
 type ErrorFormatter func(err *Error, path string, shape ErrorShape) ErrorShape
+
+// ErrorDataFormatter customizes or augments the wire `error.data` map before serialization
+// (for example, injecting `errorName`, `zodError` field errors, or domain cause metadata).
+// Returning a non-nil map replaces `shape.Data` (preserving standard `code` and `httpStatus`
+// fields if omitted); returning nil keeps the existing `data` map unchanged.
+type ErrorDataFormatter func(ctx context.Context, err *Error, path string, data map[string]any) map[string]any
 
 // RouterOption configures a Router.
 type RouterOption func(*Router)
@@ -266,6 +308,74 @@ func WithErrorFormatter(fn ErrorFormatter) RouterOption {
 	return func(r *Router) { r.errorFormatter = fn }
 }
 
+// WithErrorDataFormatter customizes or augments the `data` object of wire error responses.
+// Runs before WithErrorFormatter (when both are configured).
+func WithErrorDataFormatter(fn ErrorDataFormatter) RouterOption {
+	return func(r *Router) { r.errorDataFormatter = fn }
+}
+
+// WithErrorMapper registers an ErrorMapper used to map Go sentinel and domain errors
+// into structured *TRPCError values automatically across all procedures and request hooks.
+func WithErrorMapper(mapper *ErrorMapper) RouterOption {
+	return func(r *Router) {
+		if mapper == nil {
+			return
+		}
+		r.errorMappers = append(r.errorMappers, func(err error) *Error {
+			if mapped, ok := mapper.TryMap(err); ok {
+				return mapped
+			}
+			return nil
+		})
+	}
+}
+
+// WithErrorMapFunc appends a custom ErrorMapFunc to the router's error mapper chain.
+func WithErrorMapFunc(fn ErrorMapFunc) RouterOption {
+	return func(r *Router) {
+		if fn != nil {
+			r.errorMappers = append(r.errorMappers, fn)
+		}
+	}
+}
+
+// WithCSRFHook registers a pre-request hook (for example, NewCSRFHook) that validates
+// CSRF tokens or request origins and may attach cookies, headers, or context values.
+func WithCSRFHook(fn RequestEffectHook) RouterOption {
+	return WithRequestHook(fn)
+}
+
+// WithRequestHook appends a RequestEffectHook executed before procedure dispatch.
+// Multiple hooks run in registration order; any ResponseEffects attached are flushed
+// even if a hook returns an error.
+func WithRequestHook(fn RequestEffectHook) RouterOption {
+	return func(r *Router) {
+		if fn != nil {
+			r.requestHooks = append(r.requestHooks, fn)
+		}
+	}
+}
+
+// WithResponseEffectsHook registers a PostResponseHook invoked after procedures finish
+// on non-streaming HTTP responses, right before ResponseEffects are flushed to the writer.
+func WithResponseEffectsHook(fn PostResponseHook) RouterOption {
+	return func(r *Router) {
+		if fn != nil {
+			r.postResponseHooks = append(r.postResponseHooks, fn)
+		}
+	}
+}
+
+// WithResponseEffect registers a ResponseEffect mutator invoked right before HTTP
+// headers are written on tRPC responses.
+func WithResponseEffect(fn ResponseEffect) RouterOption {
+	return func(r *Router) {
+		if fn != nil {
+			r.responseEffects = append(r.responseEffects, fn)
+		}
+	}
+}
+
 // Router dispatches tRPC v11 queries and mutations over HTTP (batch, single, and JSONL batch streaming).
 type Router struct {
 	mu                  sync.RWMutex
@@ -280,6 +390,11 @@ type Router struct {
 	basePath            string
 	onError             ErrorHook
 	errorFormatter      ErrorFormatter
+	errorDataFormatter  ErrorDataFormatter
+	errorMappers        []ErrorMapFunc
+	requestHooks        []RequestEffectHook
+	postResponseHooks   []PostResponseHook
+	responseEffects     []ResponseEffect
 }
 
 // NewRouter creates a new tRPC v11 Router with SuperJSON, batching, and method override enabled by default.

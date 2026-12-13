@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"reflect"
@@ -99,6 +100,51 @@ type RegExp struct {
 // String formats RegExp as `/source/flags`.
 func (r RegExp) String() string {
 	return "/" + r.Source + "/" + r.Flags
+}
+
+func parseRegExpString(s string) (RegExp, error) {
+	if !strings.HasPrefix(s, "/") {
+		return RegExp{}, fmt.Errorf("trpc: invalid superjson regexp %q", s)
+	}
+	last := strings.LastIndex(s, "/")
+	if last <= 0 {
+		return RegExp{}, fmt.Errorf("trpc: invalid superjson regexp %q", s)
+	}
+	return RegExp{Source: s[1:last], Flags: s[last+1:]}, nil
+}
+
+// UnmarshalJSON implements json.Unmarshaler for RegExp, accepting either the
+// SuperJSON `/source/flags` string representation or a JSON object with
+// Source/Flags fields.
+func (r *RegExp) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*r = RegExp{}
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		parsed, err := parseRegExpString(s)
+		if err != nil {
+			return err
+		}
+		*r = parsed
+		return nil
+	}
+	type rawRegExp struct {
+		Source string `json:"Source"`
+		Flags  string `json:"Flags"`
+	}
+	var obj rawRegExp
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return err
+	}
+	r.Source = obj.Source
+	r.Flags = obj.Flags
+	return nil
 }
 
 // Set represents a JavaScript Set encoded via SuperJSON (`"set"`).
@@ -217,6 +263,10 @@ func MarshalSuperJSON(v any) ([]byte, error) {
 	})
 }
 
+type isZeroer interface {
+	IsZero() bool
+}
+
 var (
 	typeTime          = reflect.TypeOf(time.Time{})
 	typeNullTime      = reflect.TypeOf(sql.NullTime{})
@@ -225,9 +275,11 @@ var (
 	typeUndefined     = reflect.TypeOf(Undefined{})
 	typeRegExp        = reflect.TypeOf(RegExp{})
 	typeRawMessage    = reflect.TypeOf(json.RawMessage{})
+	typeJSONNumber    = reflect.TypeOf(json.Number(""))
 	typeJSONMarshaler = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
 	typeTextMarshaler = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
 	typeSuperJSONSet  = reflect.TypeOf((*superJSONSet)(nil)).Elem()
+	typeIsZeroer      = reflect.TypeOf((*isZeroer)(nil)).Elem()
 )
 
 // nullableTimeValue detects pgtype.Timestamptz / pgtype.Timestamp / pgtype.Date (without importing pgtype)
@@ -338,6 +390,8 @@ func walkValue(rv reflect.Value, seen map[visitKey]bool) (any, any) {
 		}
 		// Preserve exact raw JSON without double-decoding when it's already valid JSON
 		return json.RawMessage(append([]byte(nil), trimmed...)), nil
+	case typeJSONNumber:
+		return rv.Interface().(json.Number), nil
 	}
 
 	// Check pgtype.Timestamptz / pgtype.Timestamp / pgtype.Date and custom SuperJSONTime providers
@@ -490,18 +544,34 @@ func implementsMarshaler(rv reflect.Value, iface reflect.Type) bool {
 	return false
 }
 
+func normalizeAnn(m map[string]any) any {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
 func mergeChildAnnotations(inner map[string]any, key string, childAnn any) map[string]any {
 	if childAnn == nil {
 		return inner
 	}
-	if inner == nil {
-		inner = make(map[string]any)
-	}
 	escaped := escapeSuperJSONKey(key)
 	switch a := childAnn.(type) {
 	case []any:
+		if len(a) == 0 {
+			return inner
+		}
+		if inner == nil {
+			inner = make(map[string]any)
+		}
 		inner[escaped] = a
 	case map[string]any:
+		if len(a) == 0 {
+			return inner
+		}
+		if inner == nil {
+			inner = make(map[string]any)
+		}
 		for subKey, subVal := range a {
 			inner[escaped+"."+subKey] = subVal
 		}
@@ -509,7 +579,7 @@ func mergeChildAnnotations(inner map[string]any, key string, childAnn any) map[s
 	return inner
 }
 
-func walkSlice(rv reflect.Value, seen map[visitKey]bool) ([]any, map[string]any) {
+func walkSlice(rv reflect.Value, seen map[visitKey]bool) ([]any, any) {
 	n := rv.Len()
 	out := make([]any, n)
 	var inner map[string]any
@@ -520,17 +590,20 @@ func walkSlice(rv reflect.Value, seen map[visitKey]bool) ([]any, map[string]any)
 			inner = mergeChildAnnotations(inner, strconv.Itoa(i), ann)
 		}
 	}
-	return out, inner
+	return out, normalizeAnn(inner)
 }
 
-func walkMap(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[string]any) {
+func walkMap(rv reflect.Value, seen map[visitKey]bool) (any, any) {
 	out := make(map[string]any, rv.Len())
 	var inner map[string]any
 	iter := rv.MapRange()
 	for iter.Next() {
-		k, ok := mapKeyToString(iter.Key())
-		if !ok {
-			continue
+		k, err := mapKeyToString(iter.Key())
+		if err != nil {
+			return marshalErrorValue{err: err}, nil
+		}
+		if _, exists := out[k]; exists {
+			return marshalErrorValue{err: fmt.Errorf("trpc: duplicate serialized map key %q", k)}, nil
 		}
 		val, ann := walkValue(iter.Value(), seen)
 		out[k] = val
@@ -538,25 +611,30 @@ func walkMap(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[stri
 			inner = mergeChildAnnotations(inner, k, ann)
 		}
 	}
-	return out, inner
+	return out, normalizeAnn(inner)
 }
 
-func mapKeyToString(kv reflect.Value) (string, bool) {
-	switch kv.Kind() {
-	case reflect.String:
-		return kv.String(), true
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(kv.Int(), 10), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(kv.Uint(), 10), true
-	default:
-		if kv.Type().Implements(typeTextMarshaler) {
-			b, err := kv.Interface().(encoding.TextMarshaler).MarshalText()
-			if err == nil {
-				return string(b), true
-			}
+func mapKeyToString(kv reflect.Value) (string, error) {
+	if kv.Kind() == reflect.String {
+		return kv.String(), nil
+	}
+	if kv.Type().Implements(typeTextMarshaler) {
+		if kv.Kind() == reflect.Pointer && kv.IsNil() {
+			return "", nil
 		}
-		return fmt.Sprint(kv.Interface()), true
+		b, err := kv.Interface().(encoding.TextMarshaler).MarshalText()
+		if err != nil {
+			return "", &json.MarshalerError{Type: kv.Type(), Err: err}
+		}
+		return string(b), nil
+	}
+	switch kv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(kv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(kv.Uint(), 10), nil
+	default:
+		return "", &json.UnsupportedTypeError{Type: kv.Type()}
 	}
 }
 
@@ -567,6 +645,7 @@ type structFieldSpec struct {
 	omitZero  bool
 	asString  bool
 	tagged    bool
+	weight    int
 }
 
 func collectStructFields(rt reflect.Type) []structFieldSpec {
@@ -575,13 +654,17 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 		index []int
 	}
 	var fields []structFieldSpec
-	byName := make(map[string]int) // name -> index in fields
+	byName := make(map[string]int) // name -> index in fields (-1 means ambiguous/shadowed)
 	visited := make(map[reflect.Type]bool)
 
 	current := []queueItem{{t: rt}}
+	count := map[reflect.Type]int{rt: 1}
+
 	for len(current) > 0 {
 		var next []queueItem
+		nextCount := make(map[reflect.Type]int)
 		levelCounts := make(map[string]int)
+		levelTaggedCounts := make(map[string]int)
 		var levelFields []structFieldSpec
 
 		for _, item := range current {
@@ -589,6 +672,11 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 				continue
 			}
 			visited[item.t] = true
+
+			itemWeight := count[item.t]
+			if itemWeight < 1 {
+				itemWeight = 1
+			}
 
 			for i := 0; i < item.t.NumField(); i++ {
 				sf := item.t.Field(i)
@@ -622,7 +710,12 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 				}
 				if name == "" && sf.Anonymous && ft.Kind() == reflect.Struct &&
 					ft != typeTime && !sf.Type.Implements(typeJSONMarshaler) {
-					next = append(next, queueItem{t: ft, index: idx})
+					if !visited[ft] {
+						if nextCount[ft] == 0 {
+							next = append(next, queueItem{t: ft, index: idx})
+						}
+						nextCount[ft] += itemWeight
+					}
 					continue
 				}
 
@@ -637,8 +730,12 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 					omitZero:  opts.omitZero,
 					asString:  opts.asString,
 					tagged:    tagged,
+					weight:    itemWeight,
 				}
-				levelCounts[name]++
+				levelCounts[name] += itemWeight
+				if tagged {
+					levelTaggedCounts[name] += itemWeight
+				}
 				levelFields = append(levelFields, spec)
 			}
 		}
@@ -649,17 +746,9 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 				continue
 			}
 			if levelCounts[spec.name] > 1 {
-				// Ambiguous unless exactly one is tagged
-				var taggedSpec *structFieldSpec
-				taggedCount := 0
-				for j := range levelFields {
-					if levelFields[j].name == spec.name && levelFields[j].tagged {
-						taggedCount++
-						taggedSpec = &levelFields[j]
-					}
-				}
-				if taggedCount == 1 {
-					if taggedSpec.name == spec.name && spec.tagged {
+				// Ambiguous unless exactly one occurrence at this depth is explicitly tagged.
+				if levelTaggedCounts[spec.name] == 1 {
+					if spec.tagged && spec.weight == 1 {
 						byName[spec.name] = len(fields)
 						fields = append(fields, spec)
 					}
@@ -674,6 +763,7 @@ func collectStructFields(rt reflect.Type) []structFieldSpec {
 		}
 
 		current = next
+		count = nextCount
 	}
 	return fields
 }
@@ -736,7 +826,29 @@ func fieldByIndexSafe(rv reflect.Value, index []int) (reflect.Value, bool) {
 	return cur, true
 }
 
-func walkStruct(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[string]any) {
+func isZeroValue(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	rt := v.Type()
+	if rt.Implements(typeIsZeroer) {
+		if (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) && v.IsNil() {
+			return true
+		}
+		return v.Interface().(isZeroer).IsZero()
+	}
+	if reflect.PointerTo(rt).Implements(typeIsZeroer) {
+		if v.CanAddr() {
+			return v.Addr().Interface().(isZeroer).IsZero()
+		}
+		ptr := reflect.New(rt)
+		ptr.Elem().Set(v)
+		return ptr.Interface().(isZeroer).IsZero()
+	}
+	return v.IsZero()
+}
+
+func walkStruct(rv reflect.Value, seen map[visitKey]bool) (map[string]any, any) {
 	specs := collectStructFields(rv.Type())
 	out := make(map[string]any, len(specs))
 	var inner map[string]any
@@ -749,7 +861,7 @@ func walkStruct(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[s
 		if spec.omitEmpty && isEmptyValue(fv) {
 			continue
 		}
-		if spec.omitZero && fv.IsZero() {
+		if spec.omitZero && isZeroValue(fv) {
 			continue
 		}
 		val, ann := walkValue(fv, seen)
@@ -761,12 +873,12 @@ func walkStruct(rv reflect.Value, seen map[visitKey]bool) (map[string]any, map[s
 			inner = mergeChildAnnotations(inner, spec.name, ann)
 		}
 	}
-	return out, inner
+	return out, normalizeAnn(inner)
 }
 
 func formatAsJSONString(v any) any {
 	switch x := v.(type) {
-	case bool, int64, uint64, float32, float64, string:
+	case bool, int64, uint64, float32, float64, string, json.Number:
 		if b, err := json.Marshal(x); err == nil {
 			return string(b)
 		}
@@ -774,6 +886,23 @@ func formatAsJSONString(v any) any {
 	default:
 		return v
 	}
+}
+
+func decodeSingleJSON(trimmed []byte) (any, error) {
+	var top any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&top); err != nil {
+		return nil, err
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("trpc: trailing data after JSON value")
+		}
+		return nil, err
+	}
+	return top, nil
 }
 
 // DecodeSuperJSON decodes a SuperJSON JSON payload (`{"json": ..., "meta": ...}`)
@@ -792,10 +921,8 @@ func DecodeSuperJSON(raw []byte) (any, error) {
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
-	var top any
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&top); err != nil {
+	top, err := decodeSingleJSON(trimmed)
+	if err != nil {
 		return nil, err
 	}
 	return decodeSuperJSONValue(top, true)
@@ -877,10 +1004,8 @@ func UnmarshalSuperJSON(raw []byte, dst any) error {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}
-	var top any
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&top); err != nil {
+	top, err := decodeSingleJSON(trimmed)
+	if err != nil {
 		return err
 	}
 	plain, err := decodeSuperJSONValue(top, false)
@@ -1047,7 +1172,7 @@ func untransformSuperJSONValue(val any, ann any, convertRichTypes bool) (any, bo
 		if !convertRichTypes {
 			switch s {
 			case "-0":
-				return 0.0, false, nil
+				return math.Copysign(0, -1), false, nil
 			case "NaN", "Infinity", "-Infinity":
 				return nil, false, fmt.Errorf("trpc: superjson non-finite number %q cannot be unmarshaled via JSON", s)
 			default:
@@ -1070,16 +1195,18 @@ func untransformSuperJSONValue(val any, ann any, convertRichTypes bool) (any, bo
 			return val, false, nil
 		}
 	case "regexp":
-		if !convertRichTypes {
+		s, ok := val.(string)
+		if !ok {
 			return val, false, nil
 		}
-		s, ok := val.(string)
-		if ok && strings.HasPrefix(s, "/") {
-			if last := strings.LastIndex(s, "/"); last > 0 {
-				return RegExp{Source: s[1:last], Flags: s[last+1:]}, false, nil
-			}
+		parsed, err := parseRegExpString(s)
+		if err != nil {
+			return nil, false, err
 		}
-		return val, false, nil
+		if !convertRichTypes {
+			return s, false, nil
+		}
+		return parsed, false, nil
 	case "set":
 		return val, false, nil
 	case "map":

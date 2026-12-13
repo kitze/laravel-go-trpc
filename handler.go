@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -84,6 +87,7 @@ func (r *Router) serveHTTPWithBase(w http.ResponseWriter, req *http.Request, bas
 		return
 	}
 	if req.Method != http.MethodGet && req.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST, HEAD")
 		r.writeTopLevelError(w, req, "", nil, MethodNotSupported(fmt.Sprintf("Unsupported HTTP method %s", req.Method)))
 		return
 	}
@@ -190,18 +194,66 @@ func extractProcedurePath(req *http.Request, basePath string) string {
 
 func wantsJSONL(h http.Header) bool {
 	if ta := strings.TrimSpace(h.Get("trpc-accept")); ta != "" {
-		return strings.EqualFold(ta, "application/jsonl")
+		media, _, err := mime.ParseMediaType(ta)
+		if err != nil {
+			return strings.EqualFold(ta, "application/jsonl")
+		}
+		return strings.EqualFold(media, "application/jsonl")
 	}
-	if accept := h.Get("Accept"); accept != "" {
-		for _, part := range strings.Split(accept, ",") {
-			// Strip optional quality params like ";q=0.9"
-			media := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
-			if strings.EqualFold(media, "application/jsonl") {
-				return true
+	acceptValues := h.Values("Accept")
+	if len(acceptValues) == 0 {
+		return false
+	}
+
+	jsonlQ, jsonlIdx := -1.0, -1
+	jsonQ, jsonIdx := -1.0, -1
+	entryIdx := 0
+
+	for _, headerVal := range acceptValues {
+		for _, part := range strings.Split(headerVal, ",") {
+			idx := entryIdx
+			entryIdx++
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			media, params, err := mime.ParseMediaType(part)
+			if err != nil {
+				continue
+			}
+			q := 1.0
+			if qStr, ok := params["q"]; ok {
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(qStr), 64)
+				if err != nil || math.IsNaN(parsed) || parsed < 0 || parsed > 1 {
+					continue
+				}
+				q = parsed
+			}
+			switch {
+			case strings.EqualFold(media, "application/jsonl"):
+				if q > jsonlQ {
+					jsonlQ = q
+					jsonlIdx = idx
+				}
+			case strings.EqualFold(media, "application/json"):
+				if q > jsonQ {
+					jsonQ = q
+					jsonIdx = idx
+				}
 			}
 		}
 	}
-	return false
+
+	if jsonlQ <= 0 {
+		return false
+	}
+	if jsonQ < 0 {
+		return true
+	}
+	if jsonlQ != jsonQ {
+		return jsonlQ > jsonQ
+	}
+	return jsonlIdx < jsonIdx
 }
 
 type parsedInput struct {
@@ -285,16 +337,17 @@ func (r *Router) executeCall(
 	batchIndex int,
 	globalMW []MiddlewareFunc,
 	effects *ResponseEffects,
-) (any, *Error) {
+) callOutcome {
+	reqCtx := req.Context()
 	if proc == nil {
 		err := NotFound(fmt.Sprintf(`No procedure found on path %q`, path))
-		r.notifyError(req.Context(), path, err)
-		return nil, err
+		r.notifyError(reqCtx, path, err)
+		return callOutcome{ctx: reqCtx, err: err}
 	}
 	if !r.methodAllowed(req.Method, proc.procType) {
 		err := MethodNotSupported(fmt.Sprintf(`Unsupported %s-request to %s procedure at path %q`, req.Method, proc.procType, path))
-		r.notifyError(req.Context(), path, err)
-		return nil, err
+		r.notifyError(reqCtx, path, err)
+		return callOutcome{ctx: reqCtx, err: err}
 	}
 
 	var onDropped func(c *Context, op, name string)
@@ -307,7 +360,7 @@ func (r *Router) executeCall(
 	}
 
 	c := &Context{
-		ctx:        req.Context(),
+		ctx:        reqCtx,
 		req:        req,
 		path:       path,
 		procType:   proc.procType,
@@ -320,12 +373,38 @@ func (r *Router) executeCall(
 	}
 
 	res, err := r.executeProcedure(c, proc, globalMW)
+	callCtx := c.Context()
 	if err != nil {
 		te := r.mapError(err)
-		r.notifyError(c.Context(), path, te)
-		return nil, te
+		r.notifyError(callCtx, path, te)
+		return callOutcome{ctx: callCtx, err: te}
 	}
-	return res, nil
+	return callOutcome{ctx: callCtx, data: res}
+}
+
+func (r *Router) executeCallSafe(
+	req *http.Request,
+	path string,
+	proc *procedure,
+	in parsedInput,
+	batchIndex int,
+	globalMW []MiddlewareFunc,
+	effects *ResponseEffects,
+) (out callOutcome) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			cause, ok := rec.(error)
+			if !ok {
+				cause = fmt.Errorf("%v", rec)
+			}
+			out = callOutcome{
+				ctx:              req.Context(),
+				err:              InternalError("Internal server error", fmt.Errorf("panic in batch worker for %s: %w\n%s", path, cause, debug.Stack())),
+				callbackPanicked: true,
+			}
+		}
+	}()
+	return r.executeCall(req, path, proc, in, batchIndex, globalMW, effects)
 }
 
 func (r *Router) executeProcedure(c *Context, proc *procedure, globalMW []MiddlewareFunc) (res any, err error) {
@@ -366,6 +445,24 @@ func (r *Router) methodAllowed(method string, procType ProcedureType) bool {
 	}
 }
 
+func (r *Router) allowHeaderForProcs(procs []*procedure) string {
+	for _, proc := range procs {
+		if proc == nil {
+			continue
+		}
+		switch proc.procType {
+		case ProcedureQuery:
+			if r.allowMethodOverride {
+				return "GET, POST, HEAD"
+			}
+			return "GET, HEAD"
+		case ProcedureMutation:
+			return "POST, HEAD"
+		}
+	}
+	return "GET, POST, HEAD"
+}
+
 func (r *Router) mapError(err error) *Error {
 	if err == nil {
 		return nil
@@ -379,12 +476,15 @@ func (r *Router) mapError(err error) *Error {
 func (r *Router) formatError(ctx context.Context, err *Error, path string) ErrorShape {
 	shape := buildErrorShape(err, path)
 	if r.errorDataFormatter != nil {
-		if updated := r.errorDataFormatter(ctx, err, path, shape.Data); updated != nil {
+		original := shape.Data
+		updated := r.errorDataFormatter(ctx, err, path, maps.Clone(original))
+		if updated != nil {
+			updated = maps.Clone(updated)
 			if _, ok := updated["code"]; !ok {
-				updated["code"] = shape.Data["code"]
+				updated["code"] = original["code"]
 			}
 			if _, ok := updated["httpStatus"]; !ok {
-				updated["httpStatus"] = shape.Data["httpStatus"]
+				updated["httpStatus"] = original["httpStatus"]
 			}
 			shape.Data = updated
 		}
@@ -418,6 +518,21 @@ func (r *Router) encodeWireValue(v any) any {
 	return SuperJSONPayload{JSON: jsonVal, Meta: meta}
 }
 
+func (r *Router) fixedStandardErrorBytes() json.RawMessage {
+	if r.useSuperJSON {
+		return json.RawMessage(`{"error":{"json":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}}`)
+	}
+	return json.RawMessage(`{"error":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}`)
+}
+
+func (r *Router) fixedJSONLErrorLine(idx int) []byte {
+	rawChunk := fmt.Sprintf(`[%d,0,[[{"error":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}]]]`, idx)
+	if r.useSuperJSON {
+		return []byte(`{"json":` + rawChunk + `}`)
+	}
+	return []byte(rawChunk)
+}
+
 func (r *Router) writeTopLevelError(w http.ResponseWriter, req *http.Request, path string, effects *ResponseEffects, err *Error) {
 	r.notifyError(req.Context(), path, err)
 	shape := r.formatError(req.Context(), err, path)
@@ -428,12 +543,11 @@ func (r *Router) writeTopLevelError(w http.ResponseWriter, req *http.Request, pa
 	status := err.HTTPStatus()
 	if mErr != nil {
 		r.notifyError(req.Context(), path, InternalError("Failed to marshal error envelope", mErr))
-		if r.useSuperJSON {
-			b = []byte(`{"error":{"json":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}}`)
-		} else {
-			b = []byte(`{"error":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}`)
-		}
+		b = r.fixedStandardErrorBytes()
 		status = http.StatusInternalServerError
+	}
+	if status == http.StatusMethodNotAllowed && w.Header().Get("Allow") == "" {
+		w.Header().Set("Allow", "GET, POST, HEAD")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	r.applyEffects(w, req, effects)
@@ -442,8 +556,54 @@ func (r *Router) writeTopLevelError(w http.ResponseWriter, req *http.Request, pa
 }
 
 type callOutcome struct {
-	data any
-	err  *Error
+	ctx              context.Context
+	data             any
+	err              *Error
+	callbackPanicked bool
+}
+
+func (r *Router) marshalStandardItem(ctx context.Context, path string, out callOutcome) (raw json.RawMessage, status int) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			raw = r.fixedStandardErrorBytes()
+			status = http.StatusInternalServerError
+		}
+	}()
+
+	if out.callbackPanicked {
+		return r.fixedStandardErrorBytes(), http.StatusInternalServerError
+	}
+
+	if out.err != nil {
+		shape := r.formatError(ctx, out.err, path)
+		b, err := json.Marshal(map[string]any{
+			"error": r.encodeWireValue(shape),
+		})
+		if err != nil {
+			r.notifyError(ctx, path, InternalError("Failed to marshal error envelope", err))
+			return r.fixedStandardErrorBytes(), http.StatusInternalServerError
+		}
+		return json.RawMessage(b), out.err.HTTPStatus()
+	}
+
+	b, err := json.Marshal(map[string]any{
+		"result": map[string]any{
+			"data": r.encodeWireValue(out.data),
+		},
+	})
+	if err != nil {
+		te := InternalError("Failed to marshal tRPC response", err)
+		r.notifyError(ctx, path, te)
+		shape := r.formatError(ctx, te, path)
+		errBytes, errMarshal := json.Marshal(map[string]any{
+			"error": r.encodeWireValue(shape),
+		})
+		if errMarshal != nil {
+			return r.fixedStandardErrorBytes(), http.StatusInternalServerError
+		}
+		return json.RawMessage(errBytes), http.StatusInternalServerError
+	}
+	return json.RawMessage(b), http.StatusOK
 }
 
 func (r *Router) serveStandardJSON(
@@ -462,16 +622,14 @@ func (r *Router) serveStandardJSON(
 
 	outcomes := make([]callOutcome, len(paths))
 	if len(paths) == 1 {
-		data, err := r.executeCall(req, paths[0], procs[0], inputs[0], 0, globalMW, effects)
-		outcomes[0] = callOutcome{data: data, err: err}
+		outcomes[0] = r.executeCallSafe(req, paths[0], procs[0], inputs[0], 0, globalMW, effects)
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(len(paths))
 		for i := range paths {
 			go func(idx int) {
 				defer wg.Done()
-				data, err := r.executeCall(req, paths[idx], procs[idx], inputs[idx], idx, globalMW, effects)
-				outcomes[idx] = callOutcome{data: data, err: err}
+				outcomes[idx] = r.executeCallSafe(req, paths[idx], procs[idx], inputs[idx], idx, globalMW, effects)
 			}(i)
 		}
 		wg.Wait()
@@ -481,28 +639,19 @@ func (r *Router) serveStandardJSON(
 		hook(req.Context(), req, effects)
 	}
 
-	items := make([]map[string]any, len(outcomes))
+	rawItems := make([]json.RawMessage, len(outcomes))
 	statusSet := make(map[int]struct{}, len(outcomes))
 	lastStatus := http.StatusOK
 
 	for i, out := range outcomes {
-		if out.err != nil {
-			shape := r.formatError(req.Context(), out.err, paths[i])
-			items[i] = map[string]any{
-				"error": r.encodeWireValue(shape),
-			}
-			st := out.err.HTTPStatus()
-			statusSet[st] = struct{}{}
-			lastStatus = st
-		} else {
-			items[i] = map[string]any{
-				"result": map[string]any{
-					"data": r.encodeWireValue(out.data),
-				},
-			}
-			statusSet[http.StatusOK] = struct{}{}
-			lastStatus = http.StatusOK
+		itemCtx := out.ctx
+		if itemCtx == nil {
+			itemCtx = req.Context()
 		}
+		itemBytes, st := r.marshalStandardItem(itemCtx, paths[i], out)
+		rawItems[i] = itemBytes
+		statusSet[st] = struct{}{}
+		lastStatus = st
 	}
 
 	httpStatus := lastStatus
@@ -510,16 +659,20 @@ func (r *Router) serveStandardJSON(
 		httpStatus = http.StatusMultiStatus // 207, exact match with @trpc/server getHTTPStatusCode
 	}
 
-	var payload any
+	var body []byte
 	if isBatch {
-		payload = items
+		var err error
+		body, err = json.Marshal(rawItems)
+		if err != nil {
+			r.writeTopLevelError(w, req, "", effects, InternalError("Failed to marshal tRPC response", err))
+			return
+		}
 	} else {
-		payload = items[0]
+		body = rawItems[0]
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		r.writeTopLevelError(w, req, "", effects, InternalError("Failed to marshal tRPC response", err))
-		return
+
+	if httpStatus == http.StatusMethodNotAllowed {
+		w.Header().Set("Allow", r.allowHeaderForProcs(procs))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	r.applyEffects(w, req, effects)
@@ -547,8 +700,12 @@ func (r *Router) serveJSONLStream(
 	globalMW []MiddlewareFunc,
 	preEffects *ResponseEffects,
 ) {
+	streamCtx, cancelStream := context.WithCancel(req.Context())
+	defer cancelStream()
+	streamReq := req.WithContext(streamCtx)
+
 	w.Header().Set("Content-Type", "application/json")
-	r.applyEffects(w, req, preEffects)
+	r.applyEffects(w, streamReq, preEffects)
 	w.WriteHeader(http.StatusOK)
 
 	rc := http.NewResponseController(w)
@@ -569,36 +726,54 @@ func (r *Router) serveJSONLStream(
 		return json.Marshal(v)
 	}
 
-	var writeMu sync.Mutex
-	writeRawLine := func(line []byte) {
-		line = append(line, '\n')
+	var (
+		writeMu  sync.Mutex
+		writeErr error
+	)
+	writeRawLine := func(line []byte) error {
+		payload := make([]byte, len(line)+1)
+		copy(payload, line)
+		payload[len(line)] = '\n'
+
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_, _ = w.Write(line)
-		_ = rc.Flush()
+		if writeErr != nil {
+			return writeErr
+		}
+		if _, err := w.Write(payload); err != nil {
+			writeErr = err
+			cancelStream()
+			return err
+		}
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			writeErr = err
+			cancelStream()
+			return err
+		}
+		return nil
 	}
 
-	if headLine, err := marshalLine(head); err == nil {
-		writeRawLine(headLine)
+	headLine, err := marshalLine(head)
+	if err != nil {
+		return
+	}
+	if err := writeRawLine(headLine); err != nil {
+		return
 	}
 
-	writeChunk := func(idx int, path string, v any) {
+	writeChunk := func(ctx context.Context, idx int, path string, v any, written *bool) {
 		line, err := marshalLine(v)
 		if err != nil {
 			te := InternalError("Failed to marshal tRPC response", err)
-			r.notifyError(req.Context(), path, te)
-			shape := r.formatError(req.Context(), te, path)
+			r.notifyError(ctx, path, te)
+			shape := r.formatError(ctx, te, path)
 			fallback := []any{idx, 0, []any{[]any{map[string]any{"error": shape}}}}
 			if line, err = marshalLine(fallback); err != nil {
-				rawChunk := fmt.Sprintf(`[%d,0,[[{"error":{"message":"Internal server error","code":-32603,"data":{"code":"INTERNAL_SERVER_ERROR","httpStatus":500}}}]]]`, idx)
-				if r.useSuperJSON {
-					line = []byte(`{"json":` + rawChunk + `}`)
-				} else {
-					line = []byte(rawChunk)
-				}
+				line = r.fixedJSONLErrorLine(idx)
 			}
 		}
-		writeRawLine(line)
+		*written = true
+		_ = writeRawLine(line)
 	}
 
 	// Execute all batch calls concurrently and stream each result line immediately upon completion.
@@ -607,15 +782,28 @@ func (r *Router) serveJSONLStream(
 	for i := range paths {
 		go func(idx int) {
 			defer wg.Done()
-			data, callErr := r.executeCall(req, paths[idx], procs[idx], inputs[idx], idx, globalMW, nil)
+			var chunkWritten bool
+			defer func() {
+				if rec := recover(); rec != nil {
+					if !chunkWritten {
+						_ = writeRawLine(r.fixedJSONLErrorLine(idx))
+					}
+				}
+			}()
+
+			out := r.executeCall(streamReq, paths[idx], procs[idx], inputs[idx], idx, globalMW, nil)
+			itemCtx := out.ctx
+			if itemCtx == nil {
+				itemCtx = streamCtx
+			}
 			var entry map[string]any
-			if callErr != nil {
-				shape := r.formatError(req.Context(), callErr, paths[idx])
+			if out.err != nil {
+				shape := r.formatError(itemCtx, out.err, paths[idx])
 				entry = map[string]any{"error": shape}
 			} else {
 				entry = map[string]any{
 					"result": map[string]any{
-						"data": data,
+						"data": out.data,
 					},
 				}
 			}
@@ -625,7 +813,7 @@ func (r *Router) serveJSONLStream(
 				0,
 				[]any{[]any{entry}},
 			}
-			writeChunk(idx, paths[idx], chunk)
+			writeChunk(itemCtx, idx, paths[idx], chunk, &chunkWritten)
 		}(i)
 	}
 	wg.Wait()

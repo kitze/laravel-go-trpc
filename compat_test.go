@@ -1,6 +1,7 @@
 package trpc_test
 
 import (
+	"context"
 	"math/big"
 	"net/http/httptest"
 	"os"
@@ -255,13 +256,18 @@ console.log("ALL_TRPC_V11_COMPAT_CHECKS_PASSED");
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(nodePath, scriptPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, nodePath, scriptPath)
 	cmd.Env = append(os.Environ(),
 		"TRPC_NM="+trpcNodeModules,
 		"TRPC_URL="+srv.URL+"/api/trpc",
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			t.Fatalf("real @trpc/client v11 compat test TIMED OUT after 30s\nOutput:\n%s", string(out))
+		}
 		t.Fatalf("real @trpc/client v11 compat test FAILED: %v\nOutput:\n%s", err, string(out))
 	}
 	t.Logf("Node @trpc/client v11.17.0 output: %s", string(out))

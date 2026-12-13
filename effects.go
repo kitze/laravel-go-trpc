@@ -247,26 +247,33 @@ type EffectsResponseWriter struct {
 	wrote   bool
 }
 
-// WriteHeader applies Effects once and writes statusCode.
-func (w *EffectsResponseWriter) WriteHeader(statusCode int) {
+func (w *EffectsResponseWriter) applyEffectsOnce() {
 	if !w.wrote {
 		w.wrote = true
 		if w.Effects != nil {
 			w.Effects.Apply(w.ResponseWriter, w.Request)
 		}
 	}
+}
+
+// WriteHeader applies Effects once and writes statusCode.
+func (w *EffectsResponseWriter) WriteHeader(statusCode int) {
+	w.applyEffectsOnce()
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
 // Write applies Effects once and delegates to the underlying ResponseWriter.
 func (w *EffectsResponseWriter) Write(p []byte) (int, error) {
-	if !w.wrote {
-		w.wrote = true
-		if w.Effects != nil {
-			w.Effects.Apply(w.ResponseWriter, w.Request)
-		}
-	}
+	w.applyEffectsOnce()
 	return w.ResponseWriter.Write(p)
+}
+
+// FlushError applies Effects once before flushing the underlying ResponseWriter.
+// Implementing FlushError ensures http.NewResponseController(w).Flush() applies
+// queued headers and cookies before committing the HTTP response.
+func (w *EffectsResponseWriter) FlushError() error {
+	w.applyEffectsOnce()
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // Unwrap returns the underlying http.ResponseWriter for http.ResponseController.
